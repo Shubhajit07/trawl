@@ -17,8 +17,19 @@ const MinTrigramQuery = 3
 // Limit. This struct is the whole contract between the search package and the
 // database: search decides how to rank, store decides how to fetch.
 type NameFilter struct {
-	// Query is matched as a substring of the entry name, case-insensitively.
+	// Query is matched as a substring of the entry name, case-insensitively,
+	// using the trigram index.
 	Query string
+
+	// PathContains requires every listed string to appear somewhere in the
+	// entry's full relative path, case-insensitively.
+	//
+	// Only names are covered by the trigram index, so these become LIKE
+	// comparisons and cost a scan of the candidate rows. That is the deliberate
+	// price of not indexing every full path as well: a second trigram index over
+	// paths would be several times larger than the one over names, and paths are
+	// only needed for multi-term queries, which are the rarer case.
+	PathContains []string
 
 	VolumeIDs  []string // empty means every volume
 	Extensions []string // e.g. {"mkv", "mp4"}; without leading dots
@@ -54,6 +65,10 @@ func (s *Store) FindByName(f NameFilter) (files []File, truncated bool, err erro
 			ftsPhrase(f.Query))
 	case f.Query != "":
 		where.add(`files.name LIKE ? ESCAPE '\'`, "%"+likeEscape(f.Query)+"%")
+	}
+
+	for _, term := range f.PathContains {
+		where.add(`files.rel_path LIKE ? ESCAPE '\'`, "%"+likeEscape(term)+"%")
 	}
 
 	if len(f.VolumeIDs) > 0 {
