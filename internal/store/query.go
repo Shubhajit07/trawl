@@ -21,6 +21,14 @@ type NameFilter struct {
 	// using the trigram index.
 	Query string
 
+	// NameSubsequence matches entries whose name contains these characters in
+	// order, though not necessarily together: "hotfuzz" matches "hot fuzz.mkv".
+	//
+	// This cannot use the trigram index, so it scans. It exists as a fallback for
+	// when a substring search found nothing, which is the only time paying for a
+	// scan is better than the alternative of showing no results.
+	NameSubsequence string
+
 	// PathContains requires every listed string to appear somewhere in the
 	// entry's full relative path, case-insensitively.
 	//
@@ -65,6 +73,10 @@ func (s *Store) FindByName(f NameFilter) (files []File, truncated bool, err erro
 			ftsPhrase(f.Query))
 	case f.Query != "":
 		where.add(`files.name LIKE ? ESCAPE '\'`, "%"+likeEscape(f.Query)+"%")
+	}
+
+	if f.NameSubsequence != "" {
+		where.add(`files.name LIKE ? ESCAPE '\'`, subsequencePattern(f.NameSubsequence))
 	}
 
 	for _, term := range f.PathContains {
@@ -184,6 +196,21 @@ func (c *conditions) args() []any { return c.values }
 // tokenizer gives plain substring matching.
 func ftsPhrase(query string) string {
 	return `"` + strings.ReplaceAll(query, `"`, `""`) + `"`
+}
+
+// subsequencePattern turns "hot" into "%h%o%t%", a LIKE pattern matching those
+// characters in order with anything between them.
+//
+// Built from runes rather than bytes so that a multi-byte character is not split
+// into fragments that would match unrelated text.
+func subsequencePattern(query string) string {
+	var pattern strings.Builder
+	pattern.WriteByte('%')
+	for _, r := range query {
+		pattern.WriteString(likeEscape(string(r)))
+		pattern.WriteByte('%')
+	}
+	return pattern.String()
 }
 
 // likeEscape escapes the wildcards LIKE would otherwise interpret. Pair it with

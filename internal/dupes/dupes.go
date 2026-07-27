@@ -3,9 +3,9 @@
 // It works in three stages, each more expensive than the last, so that the cheap
 // ones eliminate almost everything before the expensive one runs:
 //
-//	1. group by size      free — sizes are already in the index
-//	2. hash the first 64KB one read per file, and short files finish here
-//	3. hash the whole file only for files that survived stage 2
+//  1. group by size      free — sizes are already in the index
+//  2. hash the first 64KB one read per file, and short files finish here
+//  3. hash the whole file only for files that survived stage 2
 //
 // The staging matters far more on network storage than locally. Every byte of
 // stages 2 and 3 crosses the network, so a naive "hash everything" approach on a

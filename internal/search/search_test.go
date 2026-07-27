@@ -377,3 +377,52 @@ func TestRunIsDeterministic(t *testing.T) {
 		}
 	}
 }
+
+// When nothing contains the query intact, the looser character-order search
+// takes over rather than reporting nothing.
+func TestRunFallsBackToSubsequence(t *testing.T) {
+	s, _ := newIndex(t, "movies/comedy/hot fuzz.mkv", "movies/action/heat.mkv")
+
+	results, err := Run(s, Request{Query: "hotfuzz"})
+	if err != nil {
+		t.Fatalf("searching: %v", err)
+	}
+	if len(results.Hits) != 1 {
+		t.Fatalf("want the spaced name found, got %v", hitPaths(results))
+	}
+	if results.Hits[0].File.Name != "hot fuzz.mkv" {
+		t.Errorf("want hot fuzz.mkv, got %q", results.Hits[0].File.Name)
+	}
+	if !results.Approximate {
+		t.Error("want Approximate set so the weaker match is not presented as exact")
+	}
+}
+
+// An exact match must never trigger the fallback, since that would both slow
+// searches down and mislabel good results.
+func TestRunDoesNotFallBackOnExactMatch(t *testing.T) {
+	s, _ := newIndex(t, "movies/action/heat.mkv")
+
+	results, err := Run(s, Request{Query: "heat"})
+	if err != nil {
+		t.Fatalf("searching: %v", err)
+	}
+	if len(results.Hits) != 1 {
+		t.Fatalf("want 1 hit, got %v", hitPaths(results))
+	}
+	if results.Approximate {
+		t.Error("want Approximate false when the query matched intact")
+	}
+}
+
+func TestRunReportsNothingWhenTrulyAbsent(t *testing.T) {
+	s, _ := newIndex(t, "movies/action/heat.mkv")
+
+	results, err := Run(s, Request{Query: "zzzzqqqq"})
+	if err != nil {
+		t.Fatalf("searching: %v", err)
+	}
+	if len(results.Hits) != 0 {
+		t.Errorf("want no hits, got %v", hitPaths(results))
+	}
+}

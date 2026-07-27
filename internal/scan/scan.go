@@ -66,12 +66,25 @@ type Options struct {
 
 // Stats are the running totals of a scan.
 type Stats struct {
-	Directories int64 // directories read from the filesystem
-	Files       int64 // file entries written to the index
-	FastPath    int64 // directories that looked unchanged and were not re-read
-	Resumed     int64 // directories skipped because a previous scan wrote them
-	Denied      int64 // directories we were not allowed to read
-	Failed      int64 // directories that failed for any other reason
+	// Directories is how many directories were listed from the filesystem. This
+	// includes those that then turned out to be unchanged, so FastPath is a
+	// subset of it, not an addition to it.
+	Directories int64
+
+	// Files counts non-directory entries written to the index.
+	Files int64
+
+	FastPath int64 // of Directories, how many were unchanged and not re-stated
+	Denied   int64 // directories we were not allowed to read
+	Failed   int64 // directories that failed for any other reason
+
+	// SkippedByResume counts directories an interrupted earlier scan had already
+	// written, so this scan did not need to visit them.
+	//
+	// Named distinctly from Result.Resumed, which is a yes/no about the scan as a
+	// whole. Result embeds Stats, so two fields called Resumed would silently
+	// shadow one another.
+	SkippedByResume int64
 }
 
 // Failure records a directory that could not be read.
@@ -264,7 +277,7 @@ func (w *walker) scanDir(relPath string) dirOutcome {
 	if err != nil {
 		return w.failed(relPath, err)
 	}
-	w.counters.files.Add(int64(len(children)))
+	w.counters.files.Add(countFiles(children))
 
 	return dirOutcome{subdirs: subdirsOf(children)}
 }
@@ -325,6 +338,18 @@ func (w *walker) subdirsFromIndex(indexed []store.File) []string {
 		}
 	}
 	return subdirs
+}
+
+// countFiles counts the non-directory entries, so that a scan reporting "n files"
+// is not silently including subdirectories in the total.
+func countFiles(children []store.File) int64 {
+	var files int64
+	for _, child := range children {
+		if !child.IsDir {
+			files++
+		}
+	}
+	return files
 }
 
 // subdirsOf lists the subdirectories among freshly read entries.
@@ -412,12 +437,12 @@ type counters struct {
 
 func (c *counters) snapshot() Stats {
 	return Stats{
-		Directories: c.directories.Load(),
-		Files:       c.files.Load(),
-		FastPath:    c.fastPath.Load(),
-		Resumed:     c.resumed.Load(),
-		Denied:      c.denied.Load(),
-		Failed:      c.failed.Load(),
+		Directories:     c.directories.Load(),
+		Files:           c.files.Load(),
+		FastPath:        c.fastPath.Load(),
+		SkippedByResume: c.resumed.Load(),
+		Denied:          c.denied.Load(),
+		Failed:          c.failed.Load(),
 	}
 }
 

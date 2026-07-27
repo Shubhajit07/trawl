@@ -95,6 +95,12 @@ type Results struct {
 	// were never ranked and a better match may exist. Worth telling the user
 	// about rather than quietly presenting a partial ranking as complete.
 	Truncated bool
+
+	// Approximate reports that no name contained the query intact, so these
+	// results come from the looser search for the query's characters in order.
+	// They are real matches, but weaker ones, and saying so avoids the impression
+	// that an exact match was found.
+	Approximate bool
 }
 
 // Run executes a search.
@@ -120,7 +126,7 @@ func Run(s *store.Store, req Request) (Results, error) {
 	terms := strings.Fields(req.Query)
 	nameQuery, pathTerms := splitQuery(terms)
 
-	candidates, truncated, err := s.FindByName(store.NameFilter{
+	filter := store.NameFilter{
 		Query:          nameQuery,
 		PathContains:   pathTerms,
 		VolumeIDs:      volumeIDs,
@@ -132,9 +138,27 @@ func Run(s *store.Store, req Request) (Results, error) {
 		OnlyDirs:       req.OnlyDirs,
 		OnlyFiles:      req.OnlyFiles,
 		Limit:          candidateLimit,
-	})
+	}
+
+	candidates, truncated, err := s.FindByName(filter)
 	if err != nil {
 		return Results{}, err
+	}
+
+	// Nothing contained the query intact. Before giving up, look for its
+	// characters in order, so "hotfuzz" still finds "hot fuzz.mkv". This scans
+	// rather than using the index, which is affordable precisely because it only
+	// happens when the alternative is showing no results at all.
+	fellBack := false
+	if len(candidates) == 0 && nameQuery != "" {
+		fellBack = true
+		filter.Query = ""
+		filter.NameSubsequence = nameQuery
+
+		candidates, truncated, err = s.FindByName(filter)
+		if err != nil {
+			return Results{}, err
+		}
 	}
 
 	hits := make([]Hit, 0, len(candidates))
@@ -155,7 +179,11 @@ func Run(s *store.Store, req Request) (Results, error) {
 		return hits[i].File.RelPath < hits[j].File.RelPath
 	})
 
-	results := Results{Considered: len(hits), Truncated: truncated}
+	results := Results{
+		Considered:  len(hits),
+		Truncated:   truncated,
+		Approximate: fellBack,
+	}
 	if len(hits) > limit {
 		hits = hits[:limit]
 	}

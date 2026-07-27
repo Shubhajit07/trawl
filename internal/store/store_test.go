@@ -549,3 +549,63 @@ func names(files []File) []string {
 	}
 	return out
 }
+
+// The subsequence fallback matches characters in order, which is how a query
+// typed without spaces still finds a name that has them.
+func TestFindByNameSubsequence(t *testing.T) {
+	s := newTestStore(t)
+	newTestVolume(t, s, "vol-1", "media", "local")
+	saveRoot(t, s, "vol-1", 1,
+		testFile("vol-1", "hot fuzz.mkv", 10),
+		testFile("vol-1", "unrelated.txt", 10),
+	)
+
+	cases := []struct {
+		name  string
+		query string
+		want  int
+	}{
+		{"characters in order across a space", "hotfuzz", 1},
+		{"already a substring", "hot", 1},
+		{"wrong order", "fuzzhot", 0},
+		{"missing character", "hotfuzzx", 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hits, _, err := s.FindByName(NameFilter{NameSubsequence: tc.query})
+			if err != nil {
+				t.Fatalf("searching %q: %v", tc.query, err)
+			}
+			if len(hits) != tc.want {
+				t.Errorf("query %q: want %d hits, got %v", tc.query, tc.want, names(hits))
+			}
+		})
+	}
+}
+
+// A subsequence query is built from user input, so LIKE wildcards inside it must
+// not become wildcards.
+func TestFindByNameSubsequenceEscapesWildcards(t *testing.T) {
+	s := newTestStore(t)
+	newTestVolume(t, s, "vol-1", "media", "local")
+	saveRoot(t, s, "vol-1", 1, testFile("vol-1", "abc.txt", 10))
+
+	// "%" would match anything if it were not escaped.
+	hits, _, err := s.FindByName(NameFilter{NameSubsequence: "%%%"})
+	if err != nil {
+		t.Fatalf("searching: %v", err)
+	}
+	if len(hits) != 0 {
+		t.Errorf("want literal %% characters, not wildcards, got %v", names(hits))
+	}
+}
+
+func TestSubsequencePattern(t *testing.T) {
+	if got := subsequencePattern("hot"); got != "%h%o%t%" {
+		t.Errorf("want %%h%%o%%t%%, got %q", got)
+	}
+	// Multi-byte characters must stay whole.
+	if got := subsequencePattern("日本"); got != "%日%本%" {
+		t.Errorf("want each rune kept whole, got %q", got)
+	}
+}
