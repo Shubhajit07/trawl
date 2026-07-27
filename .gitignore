@@ -1,0 +1,5 @@
+/trawl
+/dist/
+*.db
+*.db-wal
+*.db-shm
