@@ -1,0 +1,265 @@
+// Package dupes finds files with identical contents.
+//
+// It works in three stages, each more expensive than the last, so that the cheap
+// ones eliminate almost everything before the expensive one runs:
+//
+//	1. group by size      free — sizes are already in the index
+//	2. hash the first 64KB one read per file, and short files finish here
+//	3. hash the whole file only for files that survived stage 2
+//
+// The staging matters far more on network storage than locally. Every byte of
+// stages 2 and 3 crosses the network, so a naive "hash everything" approach on a
+// multi-terabyte NAS would take days. Filtering by size first usually discards
+// well over 90% of candidates without a single read.
+package dupes
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"os"
+	"sort"
+
+	"trawl/internal/relpath"
+	"trawl/internal/store"
+	"trawl/internal/volume"
+)
+
+// HeadSize is how much of a file stage 2 reads. Large enough that unrelated
+// files of the same size almost never agree on it, small enough to be one read.
+const HeadSize = 64 * 1024
+
+// DefaultMinSize skips small files by default. Duplicate 200-byte config files
+// are both extremely common and not worth anyone's attention.
+const DefaultMinSize = 1024 * 1024
+
+// Options configures a duplicate search.
+type Options struct {
+	// MinSize ignores files smaller than this. Zero means DefaultMinSize; set a
+	// negative value to include everything.
+	MinSize int64
+
+	// Volumes limits the search to these volume labels. Empty searches all
+	// volumes that are mounted on this machine.
+	Volumes []string
+
+	// Quick stops after comparing the first HeadSize bytes instead of hashing
+	// whole files.
+	//
+	// Off by default. Files agreeing on size and on their first 64KB are very
+	// likely identical, but "very likely" is not a good enough basis for
+	// deleting somebody's data, and these results exist to inform deletions.
+	Quick bool
+
+	// Progress, if set, is called as files are hashed.
+	Progress func(hashed, total int)
+}
+
+// File is one member of a duplicate group.
+type File struct {
+	store.File
+	VolumeLabel string
+	AbsPath     string
+}
+
+// Group is a set of files with identical contents.
+type Group struct {
+	Size  int64
+	Hash  string // the digest the group agreed on
+	Files []File
+}
+
+// Wasted returns the bytes that could be reclaimed by keeping only one copy.
+func (g Group) Wasted() int64 {
+	if len(g.Files) < 2 {
+		return 0
+	}
+	return g.Size * int64(len(g.Files)-1)
+}
+
+// Result is the outcome of a duplicate search.
+type Result struct {
+	Groups []Group
+
+	// Candidates is how many files shared a size with at least one other and so
+	// had to be read.
+	Candidates int
+
+	// Skipped counts files that could not be examined because their volume is
+	// not mounted on this machine, or could not be read.
+	Skipped int
+}
+
+// Find looks for duplicate files.
+func Find(s *store.Store, opts Options) (Result, error) {
+	minSize := opts.MinSize
+	if minSize == 0 {
+		minSize = DefaultMinSize
+	}
+
+	volumeIDs, labels, err := resolveVolumes(s, opts.Volumes)
+	if err != nil {
+		return Result{}, err
+	}
+	mountPaths, err := volume.LocalMounts(s)
+	if err != nil {
+		return Result{}, err
+	}
+
+	sameSize, err := s.SameSizeFiles(volumeIDs, minSize)
+	if err != nil {
+		return Result{}, err
+	}
+
+	// Stage 1 is already done: SameSizeFiles only returns files sharing a size.
+	// Turn them into readable candidates, dropping anything unreachable.
+	result := Result{}
+	var candidates []File
+	for _, entry := range sameSize {
+		mountPath, mounted := mountPaths[entry.VolumeID]
+		if !mounted {
+			result.Skipped++
+			continue
+		}
+		candidates = append(candidates, File{
+			File:        entry,
+			VolumeLabel: labels[entry.VolumeID],
+			AbsPath:     relpath.ToAbs(mountPath, entry.RelPath),
+		})
+	}
+	result.Candidates = len(candidates)
+
+	hashed := 0
+	report := func() {
+		hashed++
+		if opts.Progress != nil {
+			opts.Progress(hashed, len(candidates))
+		}
+	}
+
+	// Stage 2: within each size, group by the hash of the first HeadSize bytes.
+	// Stage 3: for groups that survive and are longer than that, hash in full.
+	for _, sizeGroup := range groupBySize(candidates) {
+		headGroups, skipped := groupByHash(sizeGroup, HeadSize, report)
+		result.Skipped += skipped
+
+		for headHash, group := range headGroups {
+			if len(group) < 2 {
+				continue
+			}
+
+			// A file no longer than HeadSize was read in full already, so its
+			// head hash is its content hash and there is nothing more to check.
+			if opts.Quick || group[0].Size <= HeadSize {
+				result.Groups = append(result.Groups, Group{
+					Size:  group[0].Size,
+					Hash:  headHash,
+					Files: group,
+				})
+				continue
+			}
+
+			fullGroups, skipped := groupByHash(group, 0, report)
+			result.Skipped += skipped
+			for fullHash, confirmed := range fullGroups {
+				if len(confirmed) < 2 {
+					continue
+				}
+				result.Groups = append(result.Groups, Group{
+					Size:  confirmed[0].Size,
+					Hash:  fullHash,
+					Files: confirmed,
+				})
+			}
+		}
+	}
+
+	// Biggest waste first, since that is what anyone reading this wants to act
+	// on. Paths break ties so repeated runs agree.
+	sort.Slice(result.Groups, func(i, j int) bool {
+		if a, b := result.Groups[i].Wasted(), result.Groups[j].Wasted(); a != b {
+			return a > b
+		}
+		return result.Groups[i].Files[0].AbsPath < result.Groups[j].Files[0].AbsPath
+	})
+
+	return result, nil
+}
+
+// groupBySize buckets candidates by their size, preserving nothing else. The
+// index already ordered them by size, but grouping explicitly keeps this
+// independent of that.
+func groupBySize(candidates []File) map[int64][]File {
+	groups := make(map[int64][]File)
+	for _, candidate := range candidates {
+		groups[candidate.Size] = append(groups[candidate.Size], candidate)
+	}
+	return groups
+}
+
+// groupByHash buckets files by a hash of their first limit bytes, or of the whole
+// file when limit is zero. Files that cannot be read are counted as skipped
+// rather than failing the whole search: on a live filesystem, some files always
+// disappear between being indexed and being read.
+func groupByHash(files []File, limit int64, report func()) (map[string][]File, int) {
+	groups := make(map[string][]File)
+	skipped := 0
+
+	for _, file := range files {
+		report()
+		digest, err := hashFile(file.AbsPath, limit)
+		if err != nil {
+			skipped++
+			continue
+		}
+		groups[digest] = append(groups[digest], file)
+	}
+	return groups, skipped
+}
+
+// hashFile returns the SHA-256 of a file's first limit bytes, or of the whole
+// file when limit is zero.
+func hashFile(path string, limit int64) (string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("opening %s: %w", path, err)
+	}
+	defer file.Close()
+
+	var source io.Reader = file
+	if limit > 0 {
+		source = io.LimitReader(file, limit)
+	}
+
+	digest := sha256.New()
+	if _, err := io.Copy(digest, source); err != nil {
+		return "", fmt.Errorf("reading %s: %w", path, err)
+	}
+	return hex.EncodeToString(digest.Sum(nil)), nil
+}
+
+// resolveVolumes turns labels into ids, and returns a label lookup for building
+// results. No labels means every volume.
+func resolveVolumes(s *store.Store, labels []string) (ids []string, byID map[string]string, err error) {
+	all, err := s.ListVolumes()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	byID = make(map[string]string, len(all))
+	byLabel := make(map[string]string, len(all))
+	for _, v := range all {
+		byID[v.ID] = v.Label
+		byLabel[v.Label] = v.ID
+	}
+
+	for _, label := range labels {
+		id, ok := byLabel[label]
+		if !ok {
+			return nil, nil, fmt.Errorf("no volume labelled %q (see: trawl volumes)", label)
+		}
+		ids = append(ids, id)
+	}
+	return ids, byID, nil
+}

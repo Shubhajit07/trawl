@@ -14,8 +14,6 @@ package search
 
 import (
 	"fmt"
-	"os"
-	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -23,6 +21,7 @@ import (
 	"trawl/internal/fuzzy"
 	"trawl/internal/relpath"
 	"trawl/internal/store"
+	"trawl/internal/volume"
 )
 
 // Defaults for how much work a search does.
@@ -241,25 +240,19 @@ func loadVolumes(s *store.Store) (*volumeSet, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	host, err := os.Hostname()
+	mountPaths, err := volume.LocalMounts(s)
 	if err != nil {
-		return nil, fmt.Errorf("reading hostname: %w", err)
+		return nil, err
 	}
 
 	set := &volumeSet{
 		byID:       make(map[string]store.Volume, len(all)),
 		byLabel:    make(map[string]store.Volume, len(all)),
-		mountPaths: make(map[string]string, len(all)),
+		mountPaths: mountPaths,
 	}
 	for _, v := range all {
 		set.byID[v.ID] = v
 		set.byLabel[v.Label] = v
-
-		// A volume with no mount on this machine is normal, not an error.
-		if mount, err := s.MountFor(v.ID, host, runtime.GOOS); err == nil {
-			set.mountPaths[v.ID] = mount.Path
-		}
 	}
 	return set, nil
 }

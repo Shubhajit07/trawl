@@ -183,6 +183,36 @@ func probe(path string, timeout time.Duration) bool {
 	}
 }
 
+// LocalMounts returns the mount path recorded on this machine for every volume,
+// keyed by volume id. Volumes this machine has never mounted are simply absent,
+// which is the normal state for an index merged from another host.
+//
+// Nothing is probed here, so this is cheap enough to call before a search. Use
+// Locate when you need to know whether a volume actually responds.
+func LocalMounts(s *store.Store) (map[string]string, error) {
+	volumes, err := s.ListVolumes()
+	if err != nil {
+		return nil, err
+	}
+	host, err := os.Hostname()
+	if err != nil {
+		return nil, fmt.Errorf("reading hostname: %w", err)
+	}
+
+	paths := make(map[string]string, len(volumes))
+	for _, v := range volumes {
+		mount, err := s.MountFor(v.ID, host, runtime.GOOS)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		paths[v.ID] = mount.Path
+	}
+	return paths, nil
+}
+
 // saveMountHere records the volume's location on the current machine.
 func saveMountHere(s *store.Store, volumeID, mountPath string) error {
 	host, err := os.Hostname()
