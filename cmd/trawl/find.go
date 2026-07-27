@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"strings"
 	"time"
@@ -27,7 +28,7 @@ func runFind(args []string) error {
 
 	dirsOnly := fs.Bool("dirs", false, "only directories")
 	filesOnly := fs.Bool("files", false, "only files")
-	limit := fs.Int("limit", search.DefaultLimit, "how many results to show")
+	limit := fs.Int("limit", search.DefaultLimit, "how many results to show; 0 for all")
 	pathsOnly := fs.Bool("paths", false, "print only absolute paths, one per line")
 	printZero := fs.Bool("print0", false,
 		"print only absolute paths separated by NUL, for xargs -0")
@@ -56,6 +57,11 @@ func runFind(args []string) error {
 		OnlyDirs:   *dirsOnly,
 		OnlyFiles:  *filesOnly,
 		Limit:      *limit,
+	}
+	// search.Request treats a zero Limit as "use the default", so --limit 0 is
+	// translated here into a limit nothing will reach. Matches dupes --limit 0.
+	if *limit == 0 {
+		request.Limit = math.MaxInt32
 	}
 	if newer > 0 {
 		request.ModifiedAfter = now.Add(-time.Duration(newer))

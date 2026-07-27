@@ -1,6 +1,7 @@
 package dupes
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -250,10 +251,10 @@ func TestProgressIsReported(t *testing.T) {
 	s := newFixture(t, map[string]string{"a.bin": content, "b.bin": content})
 
 	calls := 0
-	_, err := Find(s, Options{MinSize: -1, Progress: func(hashed, total int) {
+	_, err := Find(s, Options{MinSize: -1, Progress: func(read int) {
 		calls++
-		if hashed > total {
-			t.Errorf("progress reported %d hashed of %d total", hashed, total)
+		if read < 1 {
+			t.Errorf("progress reported a non-positive count: %d", read)
 		}
 	}})
 	if err != nil {
@@ -294,5 +295,103 @@ func TestHashFileRespectsLimit(t *testing.T) {
 	}
 	if head != otherHead {
 		t.Error("want identical prefixes to hash identically")
+	}
+}
+
+// Two files that begin with identical content but are different lengths are not
+// duplicates. Only the first 64KB is read in the cheap pass, so their digests
+// agree; the size has to be part of the grouping key or they would be reported
+// together, under a single wrong size.
+func TestFindSeparatesSameHeadDifferentLength(t *testing.T) {
+	head := strings.Repeat("\x00", HeadSize)
+	s := newFixture(t, map[string]string{
+		// A shared prefix, then different lengths. Each length appears twice so
+		// both survive the size-grouping pass and reach the hashing stage.
+		"short-a.bin": head + strings.Repeat("s", 100),
+		"short-b.bin": head + strings.Repeat("s", 100),
+		"long-a.bin":  head + strings.Repeat("l", 9000),
+		"long-b.bin":  head + strings.Repeat("l", 9000),
+	})
+
+	result, err := Find(s, Options{MinSize: -1})
+	if err != nil {
+		t.Fatalf("finding duplicates: %v", err)
+	}
+
+	if len(result.Groups) != 2 {
+		t.Fatalf("want 2 separate groups, got %d", len(result.Groups))
+	}
+	for _, group := range result.Groups {
+		if len(group.Files) != 2 {
+			t.Errorf("want 2 files per group, got %v", groupNames(group))
+		}
+		// Every file in a group must actually be the size the group claims.
+		for _, file := range group.Files {
+			if file.Size != group.Size {
+				t.Errorf("group reports size %d but %s is %d",
+					group.Size, file.Name, file.Size)
+			}
+		}
+	}
+}
+
+// Progress must never be reported as a fraction that overshoots, which is what
+// happened when large files were counted once per pass against a single total.
+func TestProgressCountIsMonotonicAndSane(t *testing.T) {
+	big := strings.Repeat("x", HeadSize+5000)
+	s := newFixture(t, map[string]string{"a.bin": big, "b.bin": big})
+
+	var counts []int
+	_, err := Find(s, Options{MinSize: -1, Progress: func(read int) {
+		counts = append(counts, read)
+	}})
+	if err != nil {
+		t.Fatalf("finding duplicates: %v", err)
+	}
+	if len(counts) == 0 {
+		t.Fatal("want progress reported at least once")
+	}
+	for i := 1; i < len(counts); i++ {
+		if counts[i] <= counts[i-1] {
+			t.Errorf("progress went backwards or stalled: %v", counts)
+			break
+		}
+	}
+	// Two files, each read twice (head then full), so four reads.
+	if last := counts[len(counts)-1]; last != 4 {
+		t.Errorf("want 4 reads for 2 large duplicates, got %d", last)
+	}
+}
+
+// Reading in parallel must not change which files are grouped, nor the order
+// groups come back in.
+func TestFindIsDeterministicAcrossWorkerCounts(t *testing.T) {
+	content := strings.Repeat("z", 5000)
+	other := strings.Repeat("y", 5000)
+	files := map[string]string{}
+	for i := 0; i < 8; i++ {
+		files[fmt.Sprintf("a%d.bin", i)] = content
+		files[fmt.Sprintf("b%d.bin", i)] = other
+	}
+	s := newFixture(t, files)
+
+	var reference []string
+	for _, workers := range []int{1, 2, 16, 64} {
+		result, err := Find(s, Options{MinSize: -1, Workers: workers})
+		if err != nil {
+			t.Fatalf("finding duplicates with %d workers: %v", workers, err)
+		}
+		var shape []string
+		for _, group := range result.Groups {
+			shape = append(shape, strings.Join(groupNames(group), "+"))
+		}
+		if reference == nil {
+			reference = shape
+			continue
+		}
+		if strings.Join(shape, "|") != strings.Join(reference, "|") {
+			t.Errorf("%d workers changed the result:\n want %v\n  got %v",
+				workers, reference, shape)
+		}
 	}
 }

@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"trawl/internal/parallel"
 	"trawl/internal/relpath"
 	"trawl/internal/store"
 	"trawl/internal/volume"
@@ -76,7 +77,6 @@ type Stats struct {
 
 	FastPath int64 // of Directories, how many were unchanged and not re-stated
 	Denied   int64 // directories we were not allowed to read
-	Failed   int64 // directories that failed for any other reason
 
 	// SkippedByResume counts directories an interrupted earlier scan had already
 	// written, so this scan did not need to visit them.
@@ -161,7 +161,7 @@ func Run(s *store.Store, located volume.Located, opts Options) (Result, error) {
 	var failures []Failure
 	level := []string{""} // the volume root
 	for len(level) > 0 {
-		outcomes := mapConcurrent(level, workers, w.scanDir)
+		outcomes := parallel.Map(level, workers, w.scanDir)
 
 		var next []string
 		for _, outcome := range outcomes {
@@ -383,8 +383,11 @@ func (w *walker) classify(relPath string, err error) dirOutcome {
 }
 
 // failed records a directory failure that should block cleanup.
+//
+// The count is not tracked separately: Result.Failures already holds one entry
+// per failure, and a second counter would only be another thing to keep in step
+// with it.
 func (w *walker) failed(relPath string, err error) dirOutcome {
-	w.counters.failed.Add(1)
 	return dirOutcome{failure: &Failure{RelPath: relPath, Err: err}}
 }
 
@@ -432,7 +435,6 @@ type counters struct {
 	fastPath    atomic.Int64
 	resumed     atomic.Int64
 	denied      atomic.Int64
-	failed      atomic.Int64
 }
 
 func (c *counters) snapshot() Stats {
@@ -442,19 +444,26 @@ func (c *counters) snapshot() Stats {
 		FastPath:        c.fastPath.Load(),
 		SkippedByResume: c.resumed.Load(),
 		Denied:          c.denied.Load(),
-		Failed:          c.failed.Load(),
 	}
 }
 
 // startReporting calls report about once a second until the returned function is
 // called. If report is nil the returned function does nothing.
+//
+// The stop function waits for the reporting goroutine to actually finish. Callers
+// typically write a progress line from report and then print a summary; without
+// the wait, a final progress line could land in the middle of that summary.
 func (w *walker) startReporting(report func(Stats)) (stop func()) {
 	if report == nil {
 		return func() {}
 	}
 
 	done := make(chan struct{})
+	finished := make(chan struct{})
+
 	go func() {
+		defer close(finished)
+
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		for {
@@ -466,5 +475,9 @@ func (w *walker) startReporting(report func(Stats)) (stop func()) {
 			}
 		}
 	}()
-	return func() { close(done) }
+
+	return func() {
+		close(done)
+		<-finished
+	}
 }

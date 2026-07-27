@@ -20,7 +20,10 @@ import (
 	"io"
 	"os"
 	"sort"
+	"sync"
+	"sync/atomic"
 
+	"trawl/internal/parallel"
 	"trawl/internal/relpath"
 	"trawl/internal/store"
 	"trawl/internal/volume"
@@ -33,6 +36,11 @@ const HeadSize = 64 * 1024
 // DefaultMinSize skips small files by default. Duplicate 200-byte config files
 // are both extremely common and not worth anyone's attention.
 const DefaultMinSize = 1024 * 1024
+
+// DefaultWorkers is how many files are read at once. Sized for network storage,
+// where a read is mostly waiting; the cost of overshooting on a local disk is
+// small compared with the cost of undershooting on a NAS.
+const DefaultWorkers = 16
 
 // Options configures a duplicate search.
 type Options struct {
@@ -52,8 +60,17 @@ type Options struct {
 	// deleting somebody's data, and these results exist to inform deletions.
 	Quick bool
 
-	// Progress, if set, is called as files are hashed.
-	Progress func(hashed, total int)
+	// Workers is how many files to read at once. Zero means DefaultWorkers.
+	Workers int
+
+	// Progress, if set, is called with a running count of files read.
+	//
+	// There is deliberately no total. A file large enough to need the full-hash
+	// pass is read twice, so the number of reads is not known until the first
+	// pass has finished — an earlier version reported a total and produced
+	// "hashed 4 of 2 candidates". A count that is merely incomplete beats a
+	// fraction that is wrong.
+	Progress func(read int)
 }
 
 // File is one member of a duplicate group.
@@ -66,7 +83,6 @@ type File struct {
 // Group is a set of files with identical contents.
 type Group struct {
 	Size  int64
-	Hash  string // the digest the group agreed on
 	Files []File
 }
 
@@ -130,50 +146,43 @@ func Find(s *store.Store, opts Options) (Result, error) {
 	}
 	result.Candidates = len(candidates)
 
-	hashed := 0
-	report := func() {
-		hashed++
-		if opts.Progress != nil {
-			opts.Progress(hashed, len(candidates))
-		}
+	workers := opts.Workers
+	if workers < 1 {
+		workers = DefaultWorkers
 	}
+	counter := &readCounter{report: opts.Progress}
 
-	// Stage 2: within each size, group by the hash of the first HeadSize bytes.
-	// Stage 3: for groups that survive and are longer than that, hash in full.
-	for _, sizeGroup := range groupBySize(candidates) {
-		headGroups, skipped := groupByHash(sizeGroup, HeadSize, report)
-		result.Skipped += skipped
+	// Stage 2: read the first HeadSize bytes of every candidate and group by that
+	// digest. Done across all candidates at once rather than per size group, so
+	// the whole run gets the benefit of reading many files in parallel.
+	headHashes := hashAll(candidates, HeadSize, workers, counter)
 
-		for headHash, group := range headGroups {
-			if len(group) < 2 {
+	// Stage 3: any group still holding more than one file, and longer than the
+	// part already read, gets hashed in full to confirm.
+	for _, group := range groupByDigest(candidates, headHashes) {
+		if len(group) < 2 {
+			continue
+		}
+
+		// A file no longer than HeadSize was read in full already, so its head
+		// digest is its content digest and there is nothing more to check.
+		if opts.Quick || group[0].Size <= HeadSize {
+			result.Groups = append(result.Groups, Group{Size: group[0].Size, Files: group})
+			continue
+		}
+
+		fullHashes := hashAll(group, 0, workers, counter)
+		for _, confirmed := range groupByDigest(group, fullHashes) {
+			if len(confirmed) < 2 {
 				continue
 			}
-
-			// A file no longer than HeadSize was read in full already, so its
-			// head hash is its content hash and there is nothing more to check.
-			if opts.Quick || group[0].Size <= HeadSize {
-				result.Groups = append(result.Groups, Group{
-					Size:  group[0].Size,
-					Hash:  headHash,
-					Files: group,
-				})
-				continue
-			}
-
-			fullGroups, skipped := groupByHash(group, 0, report)
-			result.Skipped += skipped
-			for fullHash, confirmed := range fullGroups {
-				if len(confirmed) < 2 {
-					continue
-				}
-				result.Groups = append(result.Groups, Group{
-					Size:  confirmed[0].Size,
-					Hash:  fullHash,
-					Files: confirmed,
-				})
-			}
+			result.Groups = append(result.Groups, Group{
+				Size:  confirmed[0].Size,
+				Files: confirmed,
+			})
 		}
 	}
+	result.Skipped += counter.unreadable()
 
 	// Biggest waste first, since that is what anyone reading this wants to act
 	// on. Paths break ties so repeated runs agree.
@@ -187,36 +196,91 @@ func Find(s *store.Store, opts Options) (Result, error) {
 	return result, nil
 }
 
-// groupBySize buckets candidates by their size, preserving nothing else. The
-// index already ordered them by size, but grouping explicitly keeps this
-// independent of that.
-func groupBySize(candidates []File) map[int64][]File {
-	groups := make(map[int64][]File)
-	for _, candidate := range candidates {
-		groups[candidate.Size] = append(groups[candidate.Size], candidate)
-	}
-	return groups
+// hashAll reads every file concurrently and returns their digests, positionally
+// matching files. A file that could not be read gets an empty digest.
+//
+// Reading in parallel is the whole point: every one of these reads is a network
+// round trip on a NAS, and doing them one at a time was leaving the connection
+// almost entirely idle.
+func hashAll(files []File, limit int64, workers int, counter *readCounter) []string {
+	return parallel.Map(files, workers, func(file File) string {
+		digest, err := hashFile(file.AbsPath, limit)
+		counter.record(err)
+		if err != nil {
+			// A file vanishing between being indexed and being read is normal on a
+			// live filesystem, and is not worth failing the whole search over.
+			return ""
+		}
+		return digest
+	})
 }
 
-// groupByHash buckets files by a hash of their first limit bytes, or of the whole
-// file when limit is zero. Files that cannot be read are counted as skipped
-// rather than failing the whole search: on a live filesystem, some files always
-// disappear between being indexed and being read.
-func groupByHash(files []File, limit int64, report func()) (map[string][]File, int) {
-	groups := make(map[string][]File)
-	skipped := 0
+// contentKey identifies a candidate group.
+//
+// Size is part of the key, not just the digest. Because only the first HeadSize
+// bytes are read in the first pass, two files of different lengths that happen to
+// begin with the same content — say 64KB of zeros — produce the same digest.
+// Keying on the digest alone would put them in one group and then report a single
+// size for all of them, which would be wrong about which files are duplicates and
+// wrong about how much space they waste.
+type contentKey struct {
+	size   int64
+	digest string
+}
 
-	for _, file := range files {
-		report()
-		digest, err := hashFile(file.AbsPath, limit)
-		if err != nil {
-			skipped++
+// groupByDigest buckets files by size and by the digest at the same position,
+// dropping those whose digest is empty because they could not be read.
+//
+// Groups come back in the order their first member appeared, so results do not
+// shuffle between runs of the same search.
+func groupByDigest(files []File, digests []string) [][]File {
+	var order []contentKey
+	groups := make(map[contentKey][]File)
+
+	for i, file := range files {
+		if digests[i] == "" {
 			continue
 		}
-		groups[digest] = append(groups[digest], file)
+		key := contentKey{size: file.Size, digest: digests[i]}
+		if _, seen := groups[key]; !seen {
+			order = append(order, key)
+		}
+		groups[key] = append(groups[key], file)
 	}
-	return groups, skipped
+
+	out := make([][]File, 0, len(order))
+	for _, key := range order {
+		out = append(out, groups[key])
+	}
+	return out
 }
+
+// readCounter tracks how many files have been read, and how many could not be,
+// across every pass. Workers call record concurrently.
+type readCounter struct {
+	read       atomic.Int64
+	failed     atomic.Int64
+	report     func(int)
+	reportOnce sync.Mutex
+}
+
+func (c *readCounter) record(err error) {
+	if err != nil {
+		c.failed.Add(1)
+	}
+	read := c.read.Add(1)
+
+	if c.report == nil {
+		return
+	}
+	// Callers write a progress line, so serialise the callback rather than let
+	// several workers interleave output.
+	c.reportOnce.Lock()
+	defer c.reportOnce.Unlock()
+	c.report(int(read))
+}
+
+func (c *readCounter) unreadable() int { return int(c.failed.Load()) }
 
 // hashFile returns the SHA-256 of a file's first limit bytes, or of the whole
 // file when limit is zero.

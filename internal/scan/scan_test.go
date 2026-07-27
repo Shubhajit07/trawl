@@ -409,9 +409,6 @@ func TestClassifySeparatesPermissionErrorsFromRealFailures(t *testing.T) {
 	if outcome := w.classify("some/dir", errors.New("input/output error")); outcome.failure == nil {
 		t.Error("want other errors reported as failures")
 	}
-	if w.counters.failed.Load() != 1 {
-		t.Error("want the failed counter incremented")
-	}
 }
 
 func TestLooksUnchanged(t *testing.T) {
@@ -469,34 +466,6 @@ func TestDefaultWorkersFavoursParallelismOnNetworkVolumes(t *testing.T) {
 	}
 	if got := DefaultWorkers("local"); got > LocalWorkers || got < 1 {
 		t.Errorf("want between 1 and %d workers for a local volume, got %d", LocalWorkers, got)
-	}
-}
-
-func TestMapConcurrentPreservesOrderAndVisitsEverything(t *testing.T) {
-	items := make([]int, 500)
-	for i := range items {
-		items[i] = i
-	}
-
-	results := mapConcurrent(items, 16, func(n int) int { return n * 2 })
-
-	if len(results) != len(items) {
-		t.Fatalf("want %d results, got %d", len(items), len(results))
-	}
-	for i, got := range results {
-		if got != i*2 {
-			t.Fatalf("result %d out of order: got %d", i, got)
-		}
-	}
-}
-
-func TestMapConcurrentHandlesDegenerateInputs(t *testing.T) {
-	if got := mapConcurrent(nil, 4, func(n int) int { return n }); len(got) != 0 {
-		t.Errorf("want no results for no items, got %d", len(got))
-	}
-	// Zero workers must be corrected rather than deadlock.
-	if got := mapConcurrent([]int{1, 2}, 0, func(n int) int { return n }); len(got) != 2 {
-		t.Errorf("want 2 results with a corrected worker count, got %d", len(got))
 	}
 }
 

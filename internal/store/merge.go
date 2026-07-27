@@ -167,8 +167,23 @@ func (s *Store) copyVolumeData(other Volume) (int64, error) {
 		return 0, fmt.Errorf("copying mounts for %q: %w", other.Label, err)
 	}
 
+	// Any local scan of this volume that never finished described entries that
+	// have just been deleted, so its record has to go too.
+	//
+	// Leaving it would make the next scan resume that old generation. Since the
+	// merged entries carry the incoming volume's higher generation numbers, the
+	// scan would be writing at a generation *below* the data it is meant to
+	// replace, and DeleteStale — which removes rows below the current generation —
+	// would find nothing to remove. Cleanup would appear to work while quietly
+	// doing nothing for a whole scan cycle.
+	if _, err := tx.Exec(
+		`DELETE FROM scans WHERE volume_id = ? AND completed_at IS NULL`, other.ID,
+	); err != nil {
+		return 0, fmt.Errorf("clearing unfinished scans for %q: %w", other.Label, err)
+	}
+
 	// Carry over the scan bookkeeping so a later merge can compare recency, and
-	// so a resumed scan does not reuse a generation number that is already spent.
+	// so the next scan takes a generation above everything just copied in.
 	if _, err := tx.Exec(`
 		UPDATE volumes SET scan_gen = ?, last_clean_scan_at = ? WHERE id = ?`,
 		other.ScanGen, nullableTimestamp(other.LastCleanScan), other.ID,

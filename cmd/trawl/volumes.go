@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"slices"
 	"time"
 
 	"trawl/internal/volume"
@@ -30,7 +31,7 @@ func runAdd(args []string) error {
 	if *label == "" {
 		return fmt.Errorf("--label is required")
 	}
-	if !validKind(*kind) {
+	if !slices.Contains(volumeKinds, *kind) {
 		return fmt.Errorf("--kind must be one of %v", volumeKinds)
 	}
 
@@ -181,13 +182,4 @@ func runRemove(args []string) error {
 	fmt.Printf("the marker file %s is still on the share; delete it if you will not re-add it\n",
 		volume.MarkerName)
 	return nil
-}
-
-func validKind(kind string) bool {
-	for _, known := range volumeKinds {
-		if kind == known {
-			return true
-		}
-	}
-	return false
 }

@@ -2,6 +2,7 @@ package fuzzy
 
 import (
 	"sort"
+	"strings"
 	"testing"
 )
 
@@ -183,5 +184,60 @@ func TestStartsWord(t *testing.T) {
 		if got := startsWord([]rune(tc.text), tc.position); got != tc.want {
 			t.Errorf("startsWord(%q, %d) = %v, want %v", tc.text, tc.position, got, tc.want)
 		}
+	}
+}
+
+// Word-start detection must work beyond ASCII. Media filenames routinely mix
+// scripts, and an ASCII-only capital test silently withholds the word-start bonus
+// from all of them.
+func TestStartsWordBeyondASCII(t *testing.T) {
+	cases := []struct {
+		name     string
+		text     string
+		position int
+		want     bool
+	}{
+		{"latin camelCase", "hotFuzz", 3, true},
+		{"cyrillic camelCase", "приветМир", 6, true},
+		{"accented camelCase", "caféÖffnung", 4, true},
+		{"cyrillic mid-word", "привет", 3, false},
+		{"after a separator, non-latin", "фильм-Хит", 6, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := startsWord([]rune(tc.text), tc.position); got != tc.want {
+				t.Errorf("startsWord(%q, %d) = %v, want %v",
+					tc.text, tc.position, got, tc.want)
+			}
+		})
+	}
+}
+
+// Case folding must not change the number of runes, or every offset computed
+// against the folded text would point somewhere else in the original.
+// strings.ToLower("İ") is two runes; unicode.ToLower is always one.
+func TestFoldCasePreservesRuneCount(t *testing.T) {
+	for _, text := range []string{"İstanbul", "ÄÖÜ", "ΣΊΣΥΦΟΣ", "日本語", "hotFuzz"} {
+		original := []rune(text)
+		folded := foldCase(original)
+		if len(folded) != len(original) {
+			t.Errorf("foldCase(%q): %d runes became %d", text, len(original), len(folded))
+		}
+	}
+
+	// The whole-string helper is what would have gone wrong.
+	if got, want := len([]rune(strings.ToLower("İ"))), 1; got == want {
+		t.Skip("this Go version folds İ to a single rune; the hazard does not apply")
+	}
+}
+
+// A name whose case folding is not one-to-one must still score without panicking
+// or matching at a nonsensical offset.
+func TestScoreHandlesAwkwardCaseFolding(t *testing.T) {
+	if _, ok := Score("istanbul", "İstanbul-2024.jpg"); !ok {
+		t.Error(`want "istanbul" to match "İstanbul-2024.jpg"`)
+	}
+	if score, ok := Score("İ", "İstanbul.jpg"); !ok || score <= 0 {
+		t.Errorf("want a positive score for a leading match, got %d ok=%v", score, ok)
 	}
 }

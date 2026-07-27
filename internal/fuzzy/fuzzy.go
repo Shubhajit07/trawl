@@ -16,7 +16,10 @@
 // of non-ASCII text, and a byte-oriented scorer would score it incoherently.
 package fuzzy
 
-import "strings"
+import (
+	"strings"
+	"unicode"
+)
 
 // Score components. These are ordinary weights rather than a tuned model; the
 // only thing that matters is their order of magnitude relative to each other.
@@ -54,9 +57,9 @@ func Score(pattern, target string) (int, bool) {
 		return 0, true
 	}
 
-	patternRunes := []rune(strings.ToLower(pattern))
-	targetRunes := []rune(strings.ToLower(target))
+	patternRunes := foldCase([]rune(pattern))
 	original := []rune(target)
+	targetRunes := foldCase(original)
 
 	if offset := indexOf(targetRunes, patternRunes); offset >= 0 {
 		return scoreSubstring(pattern, original, offset), true
@@ -123,11 +126,26 @@ func scoreSubsequence(original, target, pattern []rune) (int, bool) {
 	return score, true
 }
 
+// foldCase lower-cases each rune individually.
+//
+// Deliberately not strings.ToLower on the whole string: that can change the
+// number of runes — "İ" lower-cases to two runes — which would leave offsets into
+// the folded text pointing at the wrong positions in the original. Since the
+// original is what startsWord inspects for capitalisation, the two must stay in
+// exact one-to-one correspondence, and unicode.ToLower is rune-to-rune.
+func foldCase(runes []rune) []rune {
+	folded := make([]rune, len(runes))
+	for i, r := range runes {
+		folded[i] = unicode.ToLower(r)
+	}
+	return folded
+}
+
 // indexOf returns the first position where pattern appears in target, or -1.
 //
 // This is strings.Index in rune terms. Doing it by hand keeps every offset in
 // this package a rune offset, so there is never a question of which kind of
-// index a variable holds.
+// index a variable holds, and it stays aligned with foldCase's output.
 func indexOf(target, pattern []rune) int {
 	if len(pattern) > len(target) {
 		return -1
@@ -162,7 +180,9 @@ func startsWord(original []rune, position int) bool {
 	if isSeparator(original[position-1]) {
 		return true
 	}
-	return isLower(original[position-1]) && isUpper(original[position])
+	// unicode rather than an ASCII range check, so a capital in Cyrillic, Greek or
+	// accented Latin counts as a word start too. Media filenames are full of them.
+	return unicode.IsLower(original[position-1]) && unicode.IsUpper(original[position])
 }
 
 func isSeparator(r rune) bool {
@@ -172,6 +192,3 @@ func isSeparator(r rune) bool {
 	}
 	return false
 }
-
-func isLower(r rune) bool { return r >= 'a' && r <= 'z' }
-func isUpper(r rune) bool { return r >= 'A' && r <= 'Z' }

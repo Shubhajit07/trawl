@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"trawl/internal/relpath"
 	"trawl/internal/store"
 	"trawl/internal/volume"
 )
@@ -39,12 +40,12 @@ func addFiles(t *testing.T, s *store.Store, volumeID string, paths ...string) {
 	// Group entries by their parent so each directory is written once.
 	children := make(map[string][]store.File)
 	for _, path := range paths {
-		parent := parentOf(path)
+		parent := relpath.Parent(path)
 		children[parent] = append(children[parent], store.File{
 			VolumeID:  volumeID,
 			RelPath:   path,
 			ParentRel: parent,
-			Name:      nameOf(path),
+			Name:      relpath.Name(path),
 			Size:      100,
 			ModTime:   testTime,
 		})
@@ -60,20 +61,6 @@ func addFiles(t *testing.T, s *store.Store, volumeID string, paths ...string) {
 			t.Fatalf("saving %q: %v", parent, err)
 		}
 	}
-}
-
-func parentOf(path string) string {
-	if i := strings.LastIndex(path, "/"); i >= 0 {
-		return path[:i]
-	}
-	return ""
-}
-
-func nameOf(path string) string {
-	if i := strings.LastIndex(path, "/"); i >= 0 {
-		return path[i+1:]
-	}
-	return path
 }
 
 // hitPaths lists the stored paths of the results in rank order.

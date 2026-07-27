@@ -59,6 +59,8 @@ trawl find --ext mkv --bigger 1G      # no query: filters only
 trawl find --older 365d --bigger 1G   # big and untouched for a year
 trawl find --volume media --dirs season
 
+trawl find backup --limit 0            # every match, not just the first 20
+
 trawl find backup --print0 | xargs -0 ls -l   # feed other tools
 ```
 
@@ -83,6 +85,25 @@ The default excludes cover filesystem clutter only — `@eaDir`, `.DS_Store`,
 `$RECYCLE.BIN`, `.Spotlight-V100`, `lost+found` and similar. Your own files are
 never excluded by default, even `node_modules`; hiding things someone might search
 for is worse than a slightly larger index.
+
+Sizes are decimal throughout: `--bigger 1G` means 1,000,000,000 bytes, which is
+also how sizes are displayed back. `--newer 7d` and `--older 90d` accept days,
+hours and minutes.
+
+### Duplicates
+
+```sh
+trawl dupes                       # files over 1MB, hashed in full
+trawl dupes --min-size 0          # no minimum
+trawl dupes --quick               # compare only the first 64KB
+trawl dupes --workers 64          # more parallel reads for a slow share
+```
+
+Three passes, cheapest first: group by size (free, already indexed), hash the
+first 64KB, then hash in full to confirm. Files are read in parallel, because on
+a NAS each read is a round trip. `--quick` stops after the 64KB pass — faster, but
+those results are *likely* rather than certainly identical, which is not a good
+basis for deleting anything.
 
 ## How it works
 
@@ -180,10 +201,16 @@ internal/search/    filters and ranking
 internal/fuzzy/     the match scorer, standalone and independently testable
 internal/dupes/     duplicate detection
 internal/doctor/    filesystem measurement
+internal/parallel/  the bounded worker pool that scanning and hashing share
 internal/relpath/   every conversion between stored and native paths
 ```
 
-Dependencies: `modernc.org/sqlite` (pure Go, no cgo, includes FTS5). Nothing else.
+Dependencies, all pure Go and all already required by the SQLite driver, so none
+of them add to the binary:
+
+- `modernc.org/sqlite` — no cgo, includes FTS5
+- `github.com/dustin/go-humanize` — size and time formatting
+- `github.com/mattn/go-isatty` — terminal detection, including mintty on Windows
 
 ```sh
 go test ./...

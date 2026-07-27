@@ -12,10 +12,8 @@
 package relpath
 
 import (
-	"fmt"
 	"path"
 	"path/filepath"
-	"strings"
 )
 
 // ToAbs builds a native absolute path from a mount path and a stored relative
@@ -26,27 +24,6 @@ func ToAbs(mountPath, relPath string) string {
 		return mountPath
 	}
 	return filepath.Join(mountPath, filepath.FromSlash(relPath))
-}
-
-// ToRel converts a native absolute path into a stored path relative to
-// mountPath.
-//
-// It fails if absPath is not actually inside mountPath. Without that check a
-// stored path could contain ".." segments, which no other machine — and no
-// other mount point — would resolve the same way.
-func ToRel(mountPath, absPath string) (string, error) {
-	rel, err := filepath.Rel(mountPath, absPath)
-	if err != nil {
-		return "", fmt.Errorf("path %s is not under %s: %w", absPath, mountPath, err)
-	}
-	rel = filepath.ToSlash(rel)
-	if rel == "." {
-		return "", nil // absPath is the volume root
-	}
-	if rel == ".." || strings.HasPrefix(rel, "../") {
-		return "", fmt.Errorf("path %s escapes volume root %s", absPath, mountPath)
-	}
-	return rel, nil
 }
 
 // Child returns the stored path of an entry named name inside parentRel.

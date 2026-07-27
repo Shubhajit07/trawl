@@ -5,34 +5,6 @@ import (
 	"testing"
 )
 
-func TestToRelAndBack(t *testing.T) {
-	mount := filepath.Join("/mnt", "media")
-
-	cases := []struct {
-		name    string
-		abs     string
-		wantRel string
-	}{
-		{"volume root", mount, ""},
-		{"direct child", filepath.Join(mount, "movie.mkv"), "movie.mkv"},
-		{"nested", filepath.Join(mount, "movies", "action", "x.mkv"), "movies/action/x.mkv"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			rel, err := ToRel(mount, tc.abs)
-			if err != nil {
-				t.Fatalf("ToRel(%s): %v", tc.abs, err)
-			}
-			if rel != tc.wantRel {
-				t.Fatalf("want rel %q, got %q", tc.wantRel, rel)
-			}
-			if back := ToAbs(mount, rel); back != tc.abs {
-				t.Fatalf("round trip: want %q, got %q", tc.abs, back)
-			}
-		})
-	}
-}
-
 // Stored paths always use forward slashes so an index is portable between
 // operating systems, but the native path handed to the OS must use the local
 // separator.
@@ -44,15 +16,23 @@ func TestToAbsUsesNativeSeparators(t *testing.T) {
 	}
 }
 
-func TestToRelRejectsPathsOutsideTheVolume(t *testing.T) {
+func TestToAbs(t *testing.T) {
 	mount := filepath.Join("/mnt", "media")
-	for _, outside := range []string{
-		filepath.Join("/mnt", "other", "x"),
-		filepath.Join("/mnt"),
-	} {
-		if rel, err := ToRel(mount, outside); err == nil {
-			t.Errorf("want an error for %q outside the volume root, got %q", outside, rel)
-		}
+	cases := []struct {
+		name string
+		rel  string
+		want string
+	}{
+		{"volume root", "", mount},
+		{"direct child", "movie.mkv", filepath.Join(mount, "movie.mkv")},
+		{"nested", "movies/action/x.mkv", filepath.Join(mount, "movies", "action", "x.mkv")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ToAbs(mount, tc.rel); got != tc.want {
+				t.Errorf("ToAbs(%q, %q) = %q, want %q", mount, tc.rel, got, tc.want)
+			}
+		})
 	}
 }
 

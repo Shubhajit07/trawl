@@ -227,3 +227,97 @@ func TestMergeDetachesAfterwards(t *testing.T) {
 		t.Fatalf("ordinary queries broken after merge: %v", err)
 	}
 }
+
+// A merge replaces a volume's entries, which invalidates any local scan of that
+// volume that never finished.
+//
+// If the stale scan record survived, the next scan would resume its old
+// generation — below the generation the merged entries carry — and DeleteStale,
+// which removes rows *below* the current generation, would silently find nothing
+// to clean for a full scan cycle.
+func TestMergeClearsInterruptedLocalScan(t *testing.T) {
+	dir := t.TempDir()
+
+	remotePath := filepath.Join(dir, "remote.db")
+	remote := newStoreAt(t, remotePath)
+	newTestVolume(t, remote, "vol-1", "nas", "smb")
+	// Several completed scans, so the incoming generation is well above 1.
+	for i := 0; i < 5; i++ {
+		gen, _, err := remote.BeginScan("vol-1", testTime)
+		if err != nil {
+			t.Fatalf("remote scan %d: %v", i, err)
+		}
+		saveRoot(t, remote, "vol-1", gen, testFile("vol-1", "remote.mkv", 100))
+		if err := remote.CompleteScan("vol-1", gen, testTime.Add(time.Hour)); err != nil {
+			t.Fatalf("completing remote scan %d: %v", i, err)
+		}
+	}
+	remote.Close()
+
+	local := newStoreAt(t, filepath.Join(dir, "local.db"))
+	newTestVolume(t, local, "vol-1", "nas", "smb")
+
+	// A local scan that started and died partway through.
+	interrupted, _, err := local.BeginScan("vol-1", testTime)
+	if err != nil {
+		t.Fatalf("starting local scan: %v", err)
+	}
+	saveRoot(t, local, "vol-1", interrupted, testFile("vol-1", "local.mkv", 100))
+
+	if _, err := local.Merge(remotePath); err != nil {
+		t.Fatalf("merging: %v", err)
+	}
+
+	merged, err := local.VolumeByID("vol-1")
+	if err != nil {
+		t.Fatalf("loading merged volume: %v", err)
+	}
+	nextGen, resumed, err := local.BeginScan("vol-1", testTime)
+	if err != nil {
+		t.Fatalf("beginning post-merge scan: %v", err)
+	}
+
+	if resumed {
+		t.Error("want the invalidated scan record discarded, not resumed")
+	}
+	if nextGen <= merged.ScanGen {
+		t.Errorf("generation went backwards: merged entries are at generation %d but the "+
+			"next scan would use %d, so cleanup could never remove anything",
+			merged.ScanGen, nextGen)
+	}
+}
+
+// A merge that skips a volume must leave that volume's scan state alone,
+// including an unfinished scan that is still legitimately resumable.
+func TestMergeKeepsResumableScanWhenVolumeSkipped(t *testing.T) {
+	dir := t.TempDir()
+
+	remotePath := filepath.Join(dir, "remote.db")
+	remote := newStoreAt(t, remotePath)
+	newTestVolume(t, remote, "vol-1", "nas", "smb")
+	saveRoot(t, remote, "vol-1", 1, testFile("vol-1", "remote.mkv", 100))
+	completedScan(t, remote, "vol-1", testTime) // older than local
+	remote.Close()
+
+	local := newStoreAt(t, filepath.Join(dir, "local.db"))
+	newTestVolume(t, local, "vol-1", "nas", "smb")
+	completedScan(t, local, "vol-1", testTime.Add(time.Hour)) // newer, so the merge skips
+
+	interrupted, _, err := local.BeginScan("vol-1", testTime)
+	if err != nil {
+		t.Fatalf("starting local scan: %v", err)
+	}
+
+	if _, err := local.Merge(remotePath); err != nil {
+		t.Fatalf("merging: %v", err)
+	}
+
+	gen, resumed, err := local.BeginScan("vol-1", testTime)
+	if err != nil {
+		t.Fatalf("beginning scan: %v", err)
+	}
+	if !resumed || gen != interrupted {
+		t.Errorf("want generation %d still resumable after a skipped merge, got %d (resumed=%v)",
+			interrupted, gen, resumed)
+	}
+}

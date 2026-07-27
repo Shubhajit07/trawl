@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"slices"
 	"time"
 
 	"trawl/internal/scan"
@@ -47,7 +48,9 @@ func runIndex(args []string) error {
 		Excludes: excludes,
 	}
 	if !*noDefaultExcludes {
-		options.Excludes = append(scan.DefaultExcludes, excludes...)
+		// slices.Concat rather than append(scan.DefaultExcludes, ...), which would
+		// write into the package-level slice's array if it ever had spare capacity.
+		options.Excludes = slices.Concat(scan.DefaultExcludes, excludes)
 	}
 
 	// One volume failing should not stop the others; report at the end instead.

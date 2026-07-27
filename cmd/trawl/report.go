@@ -132,6 +132,8 @@ func runDupes(args []string) error {
 	fs.Var(&minSize, "min-size", "ignore files smaller than this")
 	quick := fs.Bool("quick", false,
 		"compare only the first 64KB instead of hashing whole files (faster, less certain)")
+	workers := fs.Int("workers", 0,
+		"files to read at once (default 16; raise it for a high-latency share)")
 	limit := fs.Int("limit", 20, "how many duplicate groups to show; 0 for all")
 	quiet := fs.Bool("quiet", false, "do not print progress")
 	if _, err := parseArgs(fs, args); err != nil {
@@ -148,14 +150,20 @@ func runDupes(args []string) error {
 		MinSize: int64(minSize),
 		Volumes: volumes,
 		Quick:   *quick,
+		Workers: *workers,
+	}
+	// dupes.Options treats a zero MinSize as "use the default", so an explicit
+	// --min-size 0 has to be passed through as "no minimum at all".
+	if int64(minSize) == 0 {
+		options.MinSize = -1
 	}
 	showProgress := !*quiet && isTerminal()
 	if showProgress {
-		options.Progress = func(hashed, total int) {
+		options.Progress = func(read int) {
 			// Every one of these reads crosses the network on a NAS, so showing
 			// the count is what makes a long run bearable.
-			if hashed%25 == 0 || hashed == total {
-				fmt.Printf("\r  hashed %d of %d candidates", hashed, total)
+			if read%25 == 0 {
+				fmt.Printf("\r  read %s files", formatCount(int64(read)))
 			}
 		}
 	}
@@ -196,7 +204,10 @@ func printDupes(result dupes.Result, limit int, quick bool) {
 		fmt.Printf("%s each, %s reclaimable:\n",
 			formatSize(group.Size), formatSize(group.Wasted()))
 		for _, file := range group.Files {
-			fmt.Printf("  %s\n", file.AbsPath)
+			// The volume label matters when copies straddle two volumes: deleting
+			// the one on the backup share is a different decision from deleting
+			// the one on the main share.
+			fmt.Printf("  [%s] %s\n", file.VolumeLabel, file.AbsPath)
 		}
 		fmt.Println()
 	}
