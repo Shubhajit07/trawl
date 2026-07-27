@@ -14,6 +14,8 @@ import (
 	"strings"
 	"text/tabwriter"
 
+	"github.com/mattn/go-isatty"
+
 	"trawl/internal/store"
 )
 
@@ -239,14 +241,16 @@ func findCommand(name string) command {
 //
 // Progress that redraws a line in place is only meaningful on a terminal;
 // anywhere else the carriage returns and clear-line escapes become garbage in a
-// log. The character-device check is what os.Stdout can tell us without a
-// dependency.
+// log.
+//
+// go-isatty is used rather than checking os.ModeCharDevice by hand because of the
+// second call below: terminals like mintty and git-bash on Windows are backed by
+// pipes, so a character-device test would report them as non-interactive and
+// silently drop progress output for every Windows user not using cmd.exe. The
+// library is already linked in as a dependency of the SQLite driver.
 func isTerminal() bool {
-	info, err := os.Stdout.Stat()
-	if err != nil {
-		return false
-	}
-	return info.Mode()&os.ModeCharDevice != 0
+	fd := os.Stdout.Fd()
+	return isatty.IsTerminal(fd) || isatty.IsCygwinTerminal(fd)
 }
 
 // newTabWriter returns the aligned-column writer used for every table trawl

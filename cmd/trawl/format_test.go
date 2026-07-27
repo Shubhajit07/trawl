@@ -6,6 +6,8 @@ import (
 	"time"
 )
 
+// Sizes are decimal: 1G is 1,000,000,000 bytes, matching what macOS Finder
+// reports and, crucially, matching how formatSize renders them back.
 func TestParseSize(t *testing.T) {
 	cases := []struct {
 		text string
@@ -13,12 +15,14 @@ func TestParseSize(t *testing.T) {
 	}{
 		{"", 0},
 		{"500", 500},
-		{"1K", 1024},
-		{"10M", 10 * 1024 * 1024},
-		{"1.5G", 1536 * 1024 * 1024},
-		{"2T", 2 * 1024 * 1024 * 1024 * 1024},
-		{"10MB", 10 * 1024 * 1024}, // the trailing B is accepted
-		{"10m", 10 * 1024 * 1024},  // and lower case
+		{"1K", 1_000},
+		{"10M", 10_000_000},
+		{"1.5G", 1_500_000_000},
+		{"2T", 2_000_000_000_000},
+		{"10MB", 10_000_000},  // the trailing B is accepted
+		{"10m", 10_000_000},   // and lower case
+		{"10MiB", 10_485_760}, // explicit binary units still work
+		{"10 MB", 10_000_000}, // and a space
 	}
 	for _, tc := range cases {
 		got, err := parseSize(tc.text)
@@ -31,7 +35,7 @@ func TestParseSize(t *testing.T) {
 		}
 	}
 
-	for _, bad := range []string{"abc", "1X2", "M", "1.2.3G"} {
+	for _, bad := range []string{"abc", "1X2", "1.2.3G", "banana"} {
 		if _, err := parseSize(bad); err == nil {
 			t.Errorf("parseSize(%q) should fail", bad)
 		}
@@ -43,11 +47,11 @@ func TestFormatSize(t *testing.T) {
 		bytes int64
 		want  string
 	}{
-		{0, "0B"},
-		{999, "999B"},
-		{1024, "1.0K"},
-		{10 * 1024 * 1024, "10.0M"},
-		{1536 * 1024 * 1024, "1.5G"},
+		{0, "0 B"},
+		{999, "999 B"},
+		{1_000, "1.0 kB"},
+		{10_000_000, "10 MB"},
+		{1_500_000_000, "1.5 GB"},
 	}
 	for _, tc := range cases {
 		if got := formatSize(tc.bytes); got != tc.want {
@@ -56,10 +60,11 @@ func TestFormatSize(t *testing.T) {
 	}
 }
 
-// Sizes should survive a round trip through both functions, since users read one
-// and type the other.
+// Parsing and formatting must agree, since users read one and type the other.
+// This is the property that mixing decimal parsing with binary formatting would
+// break.
 func TestSizeRoundTrip(t *testing.T) {
-	for _, original := range []int64{1024, 10 * 1024 * 1024, 3 * 1024 * 1024 * 1024} {
+	for _, original := range []int64{1_000, 10_000_000, 3_000_000_000} {
 		text := formatSize(original)
 		back, err := parseSize(text)
 		if err != nil {
@@ -108,10 +113,10 @@ func TestFormatWhen(t *testing.T) {
 		want string
 	}{
 		{"never scanned", time.Time{}, "never"},
-		{"seconds ago", now.Add(-10 * time.Second), "just now"},
-		{"minutes ago", now.Add(-30 * time.Minute), "30m ago"},
-		{"hours ago", now.Add(-5 * time.Hour), "5h ago"},
-		{"days ago", now.Add(-72 * time.Hour), "3d ago"},
+		{"seconds ago", now.Add(-10 * time.Second), "10 seconds ago"},
+		{"minutes ago", now.Add(-30 * time.Minute), "30 minutes ago"},
+		{"hours ago", now.Add(-5 * time.Hour), "5 hours ago"},
+		{"days ago", now.Add(-72 * time.Hour), "3 days ago"},
 	}
 	for _, tc := range cases {
 		if got := formatWhen(tc.when, now); got != tc.want {
@@ -162,7 +167,7 @@ func TestSizeAndAgeFlags(t *testing.T) {
 	if err := fs.Parse([]string{"-bigger", "10M", "-newer", "7d"}); err != nil {
 		t.Fatalf("parsing: %v", err)
 	}
-	if int64(size) != 10*1024*1024 {
+	if int64(size) != 10_000_000 {
 		t.Errorf("want 10M in bytes, got %d", int64(size))
 	}
 	if time.Duration(age) != 7*24*time.Hour {
