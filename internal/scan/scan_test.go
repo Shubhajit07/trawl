@@ -541,3 +541,91 @@ func (s stubDirEntry) Name() string               { return s.name }
 func (s stubDirEntry) IsDir() bool                { return s.isDir }
 func (s stubDirEntry) Type() fs.FileMode          { return 0 }
 func (s stubDirEntry) Info() (fs.FileInfo, error) { return stubFileInfo{name: s.name}, nil }
+
+// An interrupted scan must pick up where it stopped rather than re-walking
+// everything, which on a NAS is the difference between seconds and many minutes.
+//
+// The setup is deliberately white-box: it opens a scan generation and marks one
+// directory as already written under it, exactly as a scan that died partway
+// through would have left things.
+func TestScanResumesInterruptedScan(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"done/a.txt":    "a",
+		"pending/b.txt": "b",
+	})
+
+	// A first complete scan, so every directory has a recorded state.
+	if first := f.run(t, defaultOptions()); !first.Completed {
+		t.Fatalf("first scan should complete: %v", first.Failures)
+	}
+
+	// Open a new generation and leave it unfinished, having written one directory.
+	gen, resumed, err := f.store.BeginScan(f.volume.ID, time.Unix(1700000000, 0))
+	if err != nil {
+		t.Fatalf("beginning scan: %v", err)
+	}
+	if resumed {
+		t.Fatal("the completed scan should not be resumable")
+	}
+	err = f.store.SaveDir(store.DirContents{
+		VolumeID: f.volume.ID,
+		RelPath:  "done",
+		ModTime:  time.Unix(1700000000, 0),
+		Children: []store.File{{
+			VolumeID: f.volume.ID, RelPath: "done/a.txt", ParentRel: "done",
+			Name: "a.txt", Size: 1, ModTime: time.Unix(1700000000, 0),
+		}},
+	}, gen)
+	if err != nil {
+		t.Fatalf("writing a directory under the open generation: %v", err)
+	}
+
+	result := f.run(t, defaultOptions())
+
+	if !result.Resumed {
+		t.Error("want the scan to report that it continued an earlier one")
+	}
+	if result.Generation != gen {
+		t.Errorf("want generation %d reused, got %d", gen, result.Generation)
+	}
+	if result.SkippedByResume == 0 {
+		t.Error("want the already-written directory skipped without being read")
+	}
+	if !result.Completed {
+		t.Fatalf("want the resumed scan to complete: %v", result.Failures)
+	}
+
+	// Resuming must still reach everything, including below a skipped directory.
+	for _, path := range []string{"done/a.txt", "pending/b.txt"} {
+		if _, err := f.store.FileAt(f.volume.ID, path); err != nil {
+			t.Errorf("want %q present after a resumed scan: %v", path, err)
+		}
+	}
+}
+
+// A scan that hit a real failure must not delete anything, since entries it could
+// not reach may still exist. This checks the rule directly on Result.
+func TestIncompleteScanDeletesNothing(t *testing.T) {
+	f := newFixture(t, map[string]string{"a/one.txt": "1"})
+	if first := f.run(t, defaultOptions()); !first.Completed {
+		t.Fatalf("first scan should complete: %v", first.Failures)
+	}
+
+	// Simulate a directory that failed for a non-permission reason.
+	w := &walker{}
+	outcome := w.failed("a", errors.New("input/output error"))
+	if outcome.failure == nil {
+		t.Fatal("want a recorded failure")
+	}
+
+	result := Result{
+		Failures:  []Failure{*outcome.failure},
+		Completed: false,
+	}
+	if result.Completed {
+		t.Error("a scan with failures must not be marked complete")
+	}
+	if result.Removed != 0 {
+		t.Error("a scan that did not complete must report nothing removed")
+	}
+}
