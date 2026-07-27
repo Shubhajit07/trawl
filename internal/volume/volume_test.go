@@ -3,7 +3,6 @@ package volume
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 	"time"
 
@@ -18,69 +17,6 @@ func newTestStore(t *testing.T) *store.Store {
 	}
 	t.Cleanup(func() { s.Close() })
 	return s
-}
-
-func TestToRelAndBack(t *testing.T) {
-	mount := filepath.Join("/mnt", "media")
-
-	cases := []struct {
-		name    string
-		abs     string
-		wantRel string
-	}{
-		{"volume root", mount, ""},
-		{"direct child", filepath.Join(mount, "movie.mkv"), "movie.mkv"},
-		{"nested", filepath.Join(mount, "movies", "action", "x.mkv"), "movies/action/x.mkv"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			rel, err := ToRel(mount, tc.abs)
-			if err != nil {
-				t.Fatalf("ToRel(%s): %v", tc.abs, err)
-			}
-			if rel != tc.wantRel {
-				t.Fatalf("want rel %q, got %q", tc.wantRel, rel)
-			}
-			if back := ToAbs(mount, rel); back != tc.abs {
-				t.Fatalf("round trip: want %q, got %q", tc.abs, back)
-			}
-		})
-	}
-}
-
-// Stored paths always use forward slashes so an index is portable between
-// operating systems, but the native path handed to the OS must use the local
-// separator.
-func TestToAbsUsesNativeSeparators(t *testing.T) {
-	got := ToAbs(filepath.Join("/mnt", "media"), "movies/action/x.mkv")
-	want := filepath.Join("/mnt", "media", "movies", "action", "x.mkv")
-	if got != want {
-		t.Errorf("want %q, got %q", want, got)
-	}
-	if runtime.GOOS == "windows" && filepath.Separator == '/' {
-		t.Fatal("unexpected separator on windows")
-	}
-}
-
-func TestToRelRejectsPathsOutsideTheVolume(t *testing.T) {
-	if _, err := ToRel(filepath.Join("/mnt", "media"), filepath.Join("/mnt", "other", "x")); err == nil {
-		t.Error("want an error for a path outside the volume root")
-	}
-}
-
-func TestChildAndParent(t *testing.T) {
-	if got := Child("", "movie.mkv"); got != "movie.mkv" {
-		t.Errorf("Child at root: want %q, got %q", "movie.mkv", got)
-	}
-	if got := Child("movies/action", "x.mkv"); got != "movies/action/x.mkv" {
-		t.Errorf("Child nested: got %q", got)
-	}
-	if got := Parent("movie.mkv"); got != "" {
-		t.Errorf("Parent at root: want %q, got %q", "", got)
-	}
-	if got := Parent("movies/action/x.mkv"); got != "movies/action" {
-		t.Errorf("Parent nested: got %q", got)
-	}
 }
 
 func TestRegisterWritesMarkerAndMount(t *testing.T) {

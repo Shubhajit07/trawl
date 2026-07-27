@@ -7,8 +7,10 @@ import (
 	"time"
 )
 
+var testTime = time.Unix(1700000000, 0)
+
 // newTestStore opens a throwaway index on disk. A real file rather than
-// ":memory:" so the WAL and pragma setup is exercised the same way it is in
+// ":memory:", so the WAL and pragma setup is exercised the same way it is in
 // production.
 func newTestStore(t *testing.T) *Store {
 	t.Helper()
@@ -20,6 +22,29 @@ func newTestStore(t *testing.T) *Store {
 	return s
 }
 
+// newTestVolume creates a volume and fails the test if it cannot.
+func newTestVolume(t *testing.T, s *Store, id, label, kind string) {
+	t.Helper()
+	if err := s.CreateVolume(id, label, kind); err != nil {
+		t.Fatalf("creating volume %q: %v", label, err)
+	}
+}
+
+// saveRoot writes children into a volume's root directory, which is the shape
+// most of these tests need.
+func saveRoot(t *testing.T, s *Store, volumeID string, gen int64, children ...File) {
+	t.Helper()
+	err := s.SaveDir(DirContents{
+		VolumeID: volumeID,
+		RelPath:  "",
+		ModTime:  testTime,
+		Children: children,
+	}, gen)
+	if err != nil {
+		t.Fatalf("saving root of %s at generation %d: %v", volumeID, gen, err)
+	}
+}
+
 // testFile builds a File in the volume root, the shape the scanner produces.
 func testFile(volumeID, name string, size int64) File {
 	return File{
@@ -28,23 +53,18 @@ func testFile(volumeID, name string, size int64) File {
 		ParentRel: "",
 		Name:      name,
 		Size:      size,
-		ModTime:   time.Unix(1700000000, 0),
+		ModTime:   testTime,
 	}
 }
 
 func TestSaveAndListChildren(t *testing.T) {
 	s := newTestStore(t)
-	if err := s.CreateVolume("vol-1", "media", "smb"); err != nil {
-		t.Fatalf("creating volume: %v", err)
-	}
+	newTestVolume(t, s, "vol-1", "media", "smb")
 
-	children := []File{
+	saveRoot(t, s, "vol-1", 1,
 		testFile("vol-1", "Report_Final_v3.pdf", 1024),
 		testFile("vol-1", "holiday.jpg", 2048),
-	}
-	if err := s.SaveChildren("vol-1", "", children, 1); err != nil {
-		t.Fatalf("saving children: %v", err)
-	}
+	)
 
 	got, err := s.ChildrenOf("vol-1", "")
 	if err != nil {
@@ -60,23 +80,48 @@ func TestSaveAndListChildren(t *testing.T) {
 	}
 }
 
+// The volume root has no parent to record it, so SaveDir must write the
+// directory's own row as well as its children.
+func TestSaveDirRecordsTheDirectoryItself(t *testing.T) {
+	s := newTestStore(t)
+	newTestVolume(t, s, "vol-1", "media", "smb")
+
+	saveRoot(t, s, "vol-1", 1, testFile("vol-1", "movie.mkv", 10))
+
+	root, err := s.FileAt("vol-1", "")
+	if err != nil {
+		t.Fatalf("loading root row: %v", err)
+	}
+	if !root.IsDir {
+		t.Error("want the root recorded as a directory")
+	}
+	if !root.ModTime.Equal(testTime) {
+		t.Errorf("want root mtime %v, got %v", testTime, root.ModTime)
+	}
+	if root.DoneGen != 1 {
+		t.Errorf("want root marked done at generation 1, got %d", root.DoneGen)
+	}
+}
+
+func TestFileAtReportsMissingEntries(t *testing.T) {
+	s := newTestStore(t)
+	newTestVolume(t, s, "vol-1", "media", "smb")
+
+	if _, err := s.FileAt("vol-1", "nope.txt"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("want ErrNotFound, got %v", err)
+	}
+}
+
 // Saving the same directory twice must update rows in place rather than
 // duplicate them, and must not add a second search-index row for the same file.
-func TestSaveChildrenIsIdempotent(t *testing.T) {
+func TestSaveDirIsIdempotent(t *testing.T) {
 	s := newTestStore(t)
-	if err := s.CreateVolume("vol-1", "media", "local"); err != nil {
-		t.Fatalf("creating volume: %v", err)
-	}
+	newTestVolume(t, s, "vol-1", "media", "local")
 
-	children := []File{testFile("vol-1", "movie.mkv", 100)}
-	if err := s.SaveChildren("vol-1", "", children, 1); err != nil {
-		t.Fatalf("first save: %v", err)
-	}
+	saveRoot(t, s, "vol-1", 1, testFile("vol-1", "movie.mkv", 100))
 
-	children[0].Size = 200
-	if err := s.SaveChildren("vol-1", "", children, 2); err != nil {
-		t.Fatalf("second save: %v", err)
-	}
+	grown := testFile("vol-1", "movie.mkv", 200)
+	saveRoot(t, s, "vol-1", 2, grown)
 
 	got, err := s.ChildrenOf("vol-1", "")
 	if err != nil {
@@ -100,16 +145,11 @@ func TestSaveChildrenIsIdempotent(t *testing.T) {
 
 func TestFindByNameUsesSubstringMatching(t *testing.T) {
 	s := newTestStore(t)
-	if err := s.CreateVolume("vol-1", "media", "local"); err != nil {
-		t.Fatalf("creating volume: %v", err)
-	}
-	children := []File{
+	newTestVolume(t, s, "vol-1", "media", "local")
+	saveRoot(t, s, "vol-1", 1,
 		testFile("vol-1", "Report_Final_v3.pdf", 10),
 		testFile("vol-1", "holiday.jpg", 20),
-	}
-	if err := s.SaveChildren("vol-1", "", children, 1); err != nil {
-		t.Fatalf("saving children: %v", err)
-	}
+	)
 
 	cases := []struct {
 		name  string
@@ -134,38 +174,85 @@ func TestFindByNameUsesSubstringMatching(t *testing.T) {
 }
 
 // FTS5 has its own operator syntax. Input containing those characters must be
-// treated as literal text instead of blowing up or matching wildly.
+// treated as literal text instead of erroring or matching wildly.
 func TestFindByNameHandlesQuerySyntaxCharacters(t *testing.T) {
 	s := newTestStore(t)
-	if err := s.CreateVolume("vol-1", "media", "local"); err != nil {
-		t.Fatalf("creating volume: %v", err)
-	}
-	if err := s.SaveChildren("vol-1", "", []File{
+	newTestVolume(t, s, "vol-1", "media", "local")
+	saveRoot(t, s, "vol-1", 1,
 		testFile("vol-1", `a"b*c OR d.txt`, 10),
 		testFile("vol-1", "unrelated.txt", 10),
-	}, 1); err != nil {
-		t.Fatalf("saving children: %v", err)
-	}
+	)
 
-	for _, query := range []string{`a"b*c`, `b*c OR d`, `100%_x`} {
+	for _, query := range []string{`a"b*c`, `b*c OR d`, `100%_x`, `^caret`, `col:on`} {
 		if _, _, err := s.FindByName(NameFilter{Query: query}); err != nil {
 			t.Errorf("query %q should not error: %v", query, err)
 		}
 	}
 }
 
+func TestFindByNameFilters(t *testing.T) {
+	s := newTestStore(t)
+	newTestVolume(t, s, "vol-1", "media", "local")
+
+	big := testFile("vol-1", "big.mkv", 5_000_000)
+	small := testFile("vol-1", "small.mkv", 100)
+	doc := testFile("vol-1", "notes.txt", 100)
+	old := testFile("vol-1", "ancient.mkv", 100)
+	old.ModTime = testTime.Add(-1000 * time.Hour)
+	saveRoot(t, s, "vol-1", 1, big, small, doc, old)
+
+	cases := []struct {
+		name   string
+		filter NameFilter
+		want   []string
+	}{
+		{
+			name:   "by extension",
+			filter: NameFilter{Extensions: []string{"txt"}},
+			want:   []string{"notes.txt"},
+		},
+		{
+			name:   "by minimum size",
+			filter: NameFilter{MinSize: 1_000_000},
+			want:   []string{"big.mkv"},
+		},
+		{
+			name:   "by modification time",
+			filter: NameFilter{Extensions: []string{".mkv"}, ModifiedBefore: testTime.Add(-time.Hour)},
+			want:   []string{"ancient.mkv"},
+		},
+		{
+			name:   "directories only excludes every file",
+			filter: NameFilter{OnlyDirs: true},
+			want:   nil,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hits, _, err := s.FindByName(tc.filter)
+			if err != nil {
+				t.Fatalf("searching: %v", err)
+			}
+			if len(hits) != len(tc.want) {
+				t.Fatalf("want %v, got %v", tc.want, names(hits))
+			}
+			for i, want := range tc.want {
+				if hits[i].Name != want {
+					t.Fatalf("want %v, got %v", tc.want, names(hits))
+				}
+			}
+		})
+	}
+}
+
 func TestFindByNameReportsTruncation(t *testing.T) {
 	s := newTestStore(t)
-	if err := s.CreateVolume("vol-1", "media", "local"); err != nil {
-		t.Fatalf("creating volume: %v", err)
-	}
-	var children []File
-	for _, name := range []string{"aaa1.txt", "aaa2.txt", "aaa3.txt"} {
-		children = append(children, testFile("vol-1", name, 10))
-	}
-	if err := s.SaveChildren("vol-1", "", children, 1); err != nil {
-		t.Fatalf("saving children: %v", err)
-	}
+	newTestVolume(t, s, "vol-1", "media", "local")
+	saveRoot(t, s, "vol-1", 1,
+		testFile("vol-1", "aaa1.txt", 10),
+		testFile("vol-1", "aaa2.txt", 10),
+		testFile("vol-1", "aaa3.txt", 10),
+	)
 
 	hits, truncated, err := s.FindByName(NameFilter{Query: "aaa", Limit: 2})
 	if err != nil {
@@ -188,17 +275,13 @@ func TestFindByNameReportsTruncation(t *testing.T) {
 
 // The fast path bumps generations without rewriting rows. If it failed to do so,
 // DeleteStale would delete files that still exist.
-func TestTouchChildrenProtectsRowsFromCleanup(t *testing.T) {
+func TestTouchDirProtectsRowsFromCleanup(t *testing.T) {
 	s := newTestStore(t)
-	if err := s.CreateVolume("vol-1", "media", "nfs"); err != nil {
-		t.Fatalf("creating volume: %v", err)
-	}
-	if err := s.SaveChildren("vol-1", "", []File{testFile("vol-1", "keep.txt", 10)}, 1); err != nil {
-		t.Fatalf("saving children: %v", err)
-	}
+	newTestVolume(t, s, "vol-1", "media", "nfs")
+	saveRoot(t, s, "vol-1", 1, testFile("vol-1", "keep.txt", 10))
 
-	if err := s.TouchChildren("vol-1", "", 2); err != nil {
-		t.Fatalf("touching children: %v", err)
+	if err := s.TouchDir("vol-1", "", 2); err != nil {
+		t.Fatalf("touching directory: %v", err)
 	}
 
 	removed, err := s.DeleteStale("vol-1", 2)
@@ -215,26 +298,30 @@ func TestTouchChildrenProtectsRowsFromCleanup(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("want the touched row to survive, got %d rows", len(got))
 	}
+
+	// The directory's own row must be stamped too, or the root would be
+	// collected on the next cleanup.
+	root, err := s.FileAt("vol-1", "")
+	if err != nil {
+		t.Fatalf("loading root: %v", err)
+	}
+	if root.ScanGen != 2 || root.DoneGen != 2 {
+		t.Errorf("want root at generation 2, got scan_gen %d done_gen %d", root.ScanGen, root.DoneGen)
+	}
 }
 
 // A file that disappears from disk stops being stamped, so cleanup removes it —
 // from the search index as well as the main table.
 func TestDeleteStaleRemovesVanishedFiles(t *testing.T) {
 	s := newTestStore(t)
-	if err := s.CreateVolume("vol-1", "media", "nfs"); err != nil {
-		t.Fatalf("creating volume: %v", err)
-	}
-	if err := s.SaveChildren("vol-1", "", []File{
+	newTestVolume(t, s, "vol-1", "media", "nfs")
+	saveRoot(t, s, "vol-1", 1,
 		testFile("vol-1", "gone.txt", 10),
 		testFile("vol-1", "stays.txt", 10),
-	}, 1); err != nil {
-		t.Fatalf("saving children: %v", err)
-	}
+	)
 
-	// Second scan sees only one of the two files.
-	if err := s.SaveChildren("vol-1", "", []File{testFile("vol-1", "stays.txt", 10)}, 2); err != nil {
-		t.Fatalf("second save: %v", err)
-	}
+	// The second scan sees only one of the two files.
+	saveRoot(t, s, "vol-1", 2, testFile("vol-1", "stays.txt", 10))
 
 	removed, err := s.DeleteStale("vol-1", 2)
 	if err != nil {
@@ -258,18 +345,12 @@ func TestDeleteStaleRemovesVanishedFiles(t *testing.T) {
 func TestDeleteStaleIsScopedToOneVolume(t *testing.T) {
 	s := newTestStore(t)
 	for _, v := range []struct{ id, label string }{{"vol-1", "media"}, {"vol-2", "backup"}} {
-		if err := s.CreateVolume(v.id, v.label, "smb"); err != nil {
-			t.Fatalf("creating volume %s: %v", v.label, err)
-		}
-		if err := s.SaveChildren(v.id, "", []File{testFile(v.id, "data.bin", 10)}, 1); err != nil {
-			t.Fatalf("saving children for %s: %v", v.label, err)
-		}
+		newTestVolume(t, s, v.id, v.label, "smb")
+		saveRoot(t, s, v.id, 1, testFile(v.id, "data.bin", 10))
 	}
 
 	// vol-1 gets a fresh scan; vol-2 was never reachable.
-	if err := s.SaveChildren("vol-1", "", []File{testFile("vol-1", "data.bin", 10)}, 2); err != nil {
-		t.Fatalf("rescanning vol-1: %v", err)
-	}
+	saveRoot(t, s, "vol-1", 2, testFile("vol-1", "data.bin", 10))
 	if _, err := s.DeleteStale("vol-1", 2); err != nil {
 		t.Fatalf("cleaning up vol-1: %v", err)
 	}
@@ -285,12 +366,9 @@ func TestDeleteStaleIsScopedToOneVolume(t *testing.T) {
 
 func TestBeginScanResumesAnUnfinishedScan(t *testing.T) {
 	s := newTestStore(t)
-	if err := s.CreateVolume("vol-1", "media", "nfs"); err != nil {
-		t.Fatalf("creating volume: %v", err)
-	}
-	now := time.Unix(1700000000, 0)
+	newTestVolume(t, s, "vol-1", "media", "nfs")
 
-	first, resumed, err := s.BeginScan("vol-1", now)
+	first, resumed, err := s.BeginScan("vol-1", testTime)
 	if err != nil {
 		t.Fatalf("first BeginScan: %v", err)
 	}
@@ -299,7 +377,7 @@ func TestBeginScanResumesAnUnfinishedScan(t *testing.T) {
 	}
 
 	// The scan never completed, so the next attempt picks up where it left off.
-	second, resumed, err := s.BeginScan("vol-1", now)
+	second, resumed, err := s.BeginScan("vol-1", testTime)
 	if err != nil {
 		t.Fatalf("second BeginScan: %v", err)
 	}
@@ -307,11 +385,11 @@ func TestBeginScanResumesAnUnfinishedScan(t *testing.T) {
 		t.Fatalf("want to resume generation %d, got %d and resumed=%v", first, second, resumed)
 	}
 
-	if err := s.CompleteScan("vol-1", first, now); err != nil {
+	if err := s.CompleteScan("vol-1", first, testTime); err != nil {
 		t.Fatalf("completing scan: %v", err)
 	}
 
-	third, resumed, err := s.BeginScan("vol-1", now)
+	third, resumed, err := s.BeginScan("vol-1", testTime)
 	if err != nil {
 		t.Fatalf("third BeginScan: %v", err)
 	}
@@ -320,20 +398,98 @@ func TestBeginScanResumesAnUnfinishedScan(t *testing.T) {
 	}
 }
 
+func TestCompleteScanRecordsCleanScanTime(t *testing.T) {
+	s := newTestStore(t)
+	newTestVolume(t, s, "vol-1", "media", "nfs")
+
+	gen, _, err := s.BeginScan("vol-1", testTime)
+	if err != nil {
+		t.Fatalf("beginning scan: %v", err)
+	}
+
+	before, err := s.VolumeByID("vol-1")
+	if err != nil {
+		t.Fatalf("loading volume: %v", err)
+	}
+	if !before.LastCleanScan.IsZero() {
+		t.Error("want no clean scan recorded before completion")
+	}
+
+	if err := s.CompleteScan("vol-1", gen, testTime); err != nil {
+		t.Fatalf("completing scan: %v", err)
+	}
+	after, err := s.VolumeByID("vol-1")
+	if err != nil {
+		t.Fatalf("loading volume: %v", err)
+	}
+	if after.LastCleanScan.IsZero() {
+		t.Error("want a clean scan time after completion")
+	}
+}
+
+func TestSameSizeFilesGroupsCandidates(t *testing.T) {
+	s := newTestStore(t)
+	newTestVolume(t, s, "vol-1", "media", "local")
+	saveRoot(t, s, "vol-1", 1,
+		testFile("vol-1", "a.bin", 1000),
+		testFile("vol-1", "b.bin", 1000),
+		testFile("vol-1", "unique.bin", 2000),
+		testFile("vol-1", "tiny-a.bin", 5),
+		testFile("vol-1", "tiny-b.bin", 5),
+	)
+
+	got, err := s.SameSizeFiles(nil, 100)
+	if err != nil {
+		t.Fatalf("finding same-size files: %v", err)
+	}
+	// Only a.bin and b.bin qualify: unique.bin has no partner, and the tiny
+	// pair is below the minimum size.
+	if len(got) != 2 {
+		t.Fatalf("want 2 candidates, got %v", names(got))
+	}
+	for _, f := range got {
+		if f.Size != 1000 {
+			t.Errorf("unexpected candidate %s of size %d", f.Name, f.Size)
+		}
+	}
+}
+
+func TestExtensionTotals(t *testing.T) {
+	s := newTestStore(t)
+	newTestVolume(t, s, "vol-1", "media", "local")
+	saveRoot(t, s, "vol-1", 1,
+		testFile("vol-1", "a.MKV", 100),
+		testFile("vol-1", "b.mkv", 200),
+		testFile("vol-1", "README", 5),
+	)
+
+	totals, err := s.ExtensionTotals(nil)
+	if err != nil {
+		t.Fatalf("totalling extensions: %v", err)
+	}
+
+	byExt := make(map[string]ExtensionTotal)
+	for _, entry := range totals {
+		byExt[entry.Extension] = entry
+	}
+	if got := byExt[".mkv"]; got.Count != 2 || got.Bytes != 300 {
+		t.Errorf("want .mkv to fold case and total 2 files / 300 bytes, got %+v", got)
+	}
+	if got := byExt["(none)"]; got.Count != 1 {
+		t.Errorf("want extensionless files counted, got %+v", got)
+	}
+}
+
 func TestDeleteVolumeRemovesEverything(t *testing.T) {
 	s := newTestStore(t)
-	if err := s.CreateVolume("vol-1", "media", "smb"); err != nil {
-		t.Fatalf("creating volume: %v", err)
-	}
+	newTestVolume(t, s, "vol-1", "media", "smb")
 	if err := s.SaveMount(Mount{
 		VolumeID: "vol-1", Host: "laptop", OS: "darwin",
-		Path: "/Volumes/media", SeenAt: time.Unix(1700000000, 0),
+		Path: "/Volumes/media", SeenAt: testTime,
 	}); err != nil {
 		t.Fatalf("saving mount: %v", err)
 	}
-	if err := s.SaveChildren("vol-1", "", []File{testFile("vol-1", "movie.mkv", 10)}, 1); err != nil {
-		t.Fatalf("saving children: %v", err)
-	}
+	saveRoot(t, s, "vol-1", 1, testFile("vol-1", "movie.mkv", 10))
 
 	if err := s.DeleteVolume("vol-1"); err != nil {
 		t.Fatalf("deleting volume: %v", err)
@@ -360,9 +516,8 @@ func TestDeleteVolumeRemovesEverything(t *testing.T) {
 
 func TestMountRoundTrip(t *testing.T) {
 	s := newTestStore(t)
-	if err := s.CreateVolume("vol-1", "media", "smb"); err != nil {
-		t.Fatalf("creating volume: %v", err)
-	}
+	newTestVolume(t, s, "vol-1", "media", "smb")
+
 	if _, err := s.MountFor("vol-1", "laptop", "darwin"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("want ErrNotFound before any mount is saved, got %v", err)
 	}
@@ -370,14 +525,14 @@ func TestMountRoundTrip(t *testing.T) {
 	for _, path := range []string{"/Volumes/media", "/Volumes/media-1"} {
 		if err := s.SaveMount(Mount{
 			VolumeID: "vol-1", Host: "laptop", OS: "darwin",
-			Path: path, SeenAt: time.Unix(1700000000, 0),
+			Path: path, SeenAt: testTime,
 		}); err != nil {
 			t.Fatalf("saving mount %s: %v", path, err)
 		}
 	}
 
-	// A remount at a different path updates the existing row instead of adding
-	// a second one, which is what macOS does when a share reconnects.
+	// A remount at a different path updates the existing row instead of adding a
+	// second one, which is what macOS does when a share reconnects.
 	got, err := s.MountFor("vol-1", "laptop", "darwin")
 	if err != nil {
 		t.Fatalf("loading mount: %v", err)

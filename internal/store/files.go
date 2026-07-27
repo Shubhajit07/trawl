@@ -2,8 +2,11 @@ package store
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
+
+	"trawl/internal/relpath"
 )
 
 // File is one indexed entry: a file or a directory.
@@ -32,11 +35,16 @@ type File struct {
 //
 // The scanner calls this before touching the network so it can compare what is
 // on disk against what was indexed last time.
+//
+// The volume root is the one entry whose rel_path and parent_rel are both "",
+// making it look like its own child. Excluding rows where the two are equal
+// keeps it out of its own listing.
 func (s *Store) ChildrenOf(volumeID, parentRel string) ([]File, error) {
 	rows, err := s.db.Query(`
 		SELECT id, volume_id, rel_path, parent_rel, name, is_dir, size, mtime, scan_gen, done_gen
 		FROM files
-		WHERE volume_id = ? AND parent_rel = ?`,
+		WHERE volume_id = ? AND parent_rel = ?
+		  AND rel_path != parent_rel`,
 		volumeID, parentRel,
 	)
 	if err != nil {
@@ -62,39 +70,90 @@ func (s *Store) ChildrenOf(volumeID, parentRel string) ([]File, error) {
 	return out, rows.Err()
 }
 
-// SaveChildren writes the current contents of one directory, in one
-// transaction, and marks the directory itself as fully enumerated for this
-// generation.
+// DirContents is one directory as the scanner found it on disk.
+type DirContents struct {
+	VolumeID string
+	RelPath  string    // "" for the volume root
+	ModTime  time.Time // the directory's own modification time
+	Children []File
+}
+
+// FileAt returns the entry recorded at relPath, or ErrNotFound if there is
+// none. The scanner uses it to read a directory's own recorded state before
+// deciding whether the directory needs re-reading.
+func (s *Store) FileAt(volumeID, relPath string) (File, error) {
+	var (
+		f     File
+		isDir int
+		mtime int64
+	)
+	err := s.db.QueryRow(`
+		SELECT id, volume_id, rel_path, parent_rel, name, is_dir, size, mtime, scan_gen, done_gen
+		FROM files WHERE volume_id = ? AND rel_path = ?`,
+		volumeID, relPath,
+	).Scan(&f.ID, &f.VolumeID, &f.RelPath, &f.ParentRel,
+		&f.Name, &isDir, &f.Size, &mtime, &f.ScanGen, &f.DoneGen)
+
+	if errors.Is(err, sql.ErrNoRows) {
+		return File{}, fmt.Errorf("entry %q: %w", relPath, ErrNotFound)
+	}
+	if err != nil {
+		return File{}, fmt.Errorf("loading entry %q: %w", relPath, err)
+	}
+	f.IsDir = isDir == 1
+	f.ModTime = time.Unix(mtime, 0)
+	return f, nil
+}
+
+// SaveDir writes the current contents of one directory in a single transaction,
+// then marks the directory itself as fully enumerated for this generation.
+//
+// The directory's own row is written too, not just its children. That covers the
+// volume root, which has no parent to record it, and it keeps the recorded
+// directory modification time in step with what the scanner just saw — which is
+// the value the next scan compares against.
 //
 // Note what this does NOT do: it never deletes anything. Entries that have
 // disappeared from disk are left in place carrying an older generation number,
-// and are removed later by DeleteStale — but only once the whole volume has
-// been scanned without error. That ordering is deliberate. If a NAS goes
-// offline halfway through a scan, the worst outcome is some stale rows that the
-// next successful scan cleans up. The alternative, deleting as we go, would
-// throw away good records for directories we simply could not reach.
-func (s *Store) SaveChildren(volumeID, parentRel string, children []File, gen int64) error {
+// and are removed later by DeleteStale — but only once the whole volume has been
+// scanned without error. That ordering is deliberate. If a NAS goes offline
+// halfway through a scan, the worst outcome is some stale rows that the next
+// successful scan clears. Deleting as we go would instead throw away good
+// records for directories we merely failed to reach.
+func (s *Store) SaveDir(dir DirContents, gen int64) error {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return fmt.Errorf("starting write for %q: %w", parentRel, err)
+		return fmt.Errorf("starting write for %q: %w", dir.RelPath, err)
 	}
 	defer tx.Rollback()
 
-	for _, child := range children {
+	self := File{
+		VolumeID:  dir.VolumeID,
+		RelPath:   dir.RelPath,
+		ParentRel: relpath.Parent(dir.RelPath),
+		Name:      relpath.Name(dir.RelPath),
+		IsDir:     true,
+		ModTime:   dir.ModTime,
+	}
+	if err := upsertFile(tx, self, gen); err != nil {
+		return err
+	}
+
+	for _, child := range dir.Children {
 		if err := upsertFile(tx, child, gen); err != nil {
 			return err
 		}
 	}
 
-	// Mark the directory done only after its children are in this transaction,
-	// so a crash can never leave a directory claiming to be complete when it
-	// is not. An interrupted scan resumes by skipping directories whose
-	// done_gen already equals the current generation.
+	// Marked done only after the children are in this same transaction, so a
+	// crash can never leave a directory claiming to be complete when it is not.
+	// An interrupted scan resumes by skipping directories whose done_gen already
+	// matches the current generation.
 	if _, err := tx.Exec(
 		`UPDATE files SET done_gen = ? WHERE volume_id = ? AND rel_path = ?`,
-		gen, volumeID, parentRel,
+		gen, dir.VolumeID, dir.RelPath,
 	); err != nil {
-		return fmt.Errorf("marking %q done: %w", parentRel, err)
+		return fmt.Errorf("marking %q done: %w", dir.RelPath, err)
 	}
 
 	return tx.Commit()
@@ -148,57 +207,36 @@ func upsertFile(tx *sql.Tx, f File, gen int64) error {
 	return nil
 }
 
-// TouchChildren bumps the generation on a directory's children without
+// TouchDir bumps the generation on a directory and its children without
 // rewriting them, and marks the directory done.
 //
-// This is the fast path: when a directory looks unchanged, we skip asking the
-// server for each child's size and modification time — the expensive part over
-// NFS or SMB. The rows still need the current generation stamped on them, or
-// DeleteStale would mistake them for entries that had vanished.
+// This is the fast path. When a directory looks unchanged, we skip asking the
+// server for each child's size and modification time, which over NFS or SMB is
+// the expensive part. The rows still need the current generation stamped on
+// them, or DeleteStale would mistake them for entries that had vanished.
 //
-// Subdirectories are still visited separately afterwards. A directory's own
-// modification time says nothing about what changed deeper inside it.
-func (s *Store) TouchChildren(volumeID, parentRel string, gen int64) error {
+// Subdirectories are still visited afterwards. A directory's own modification
+// time says nothing about what changed deeper inside it.
+func (s *Store) TouchDir(volumeID, relPath string, gen int64) error {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return fmt.Errorf("starting touch for %q: %w", parentRel, err)
+		return fmt.Errorf("starting touch for %q: %w", relPath, err)
 	}
 	defer tx.Rollback()
 
 	if _, err := tx.Exec(
 		`UPDATE files SET scan_gen = ? WHERE volume_id = ? AND parent_rel = ?`,
-		gen, volumeID, parentRel,
+		gen, volumeID, relPath,
 	); err != nil {
-		return fmt.Errorf("touching children of %q: %w", parentRel, err)
+		return fmt.Errorf("touching children of %q: %w", relPath, err)
 	}
+	// The directory's own row, which for the volume root has no parent to stamp
+	// it. Marked done at the same time.
 	if _, err := tx.Exec(
-		`UPDATE files SET done_gen = ? WHERE volume_id = ? AND rel_path = ?`,
-		gen, volumeID, parentRel,
+		`UPDATE files SET scan_gen = ?, done_gen = ? WHERE volume_id = ? AND rel_path = ?`,
+		gen, gen, volumeID, relPath,
 	); err != nil {
-		return fmt.Errorf("marking %q done: %w", parentRel, err)
-	}
-	return tx.Commit()
-}
-
-// EnsureRoot makes sure the volume root has a row, so that the scanner has
-// somewhere to record done_gen for the top level.
-func (s *Store) EnsureRoot(volumeID string, modTime time.Time, gen int64) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return fmt.Errorf("starting root write: %w", err)
-	}
-	defer tx.Rollback()
-
-	root := File{
-		VolumeID:  volumeID,
-		RelPath:   "", // the volume root is the empty relative path
-		ParentRel: "",
-		Name:      "",
-		IsDir:     true,
-		ModTime:   modTime,
-	}
-	if err := upsertFile(tx, root, gen); err != nil {
-		return err
+		return fmt.Errorf("marking %q done: %w", relPath, err)
 	}
 	return tx.Commit()
 }
