@@ -52,7 +52,7 @@ func runStat(args []string) error {
 			return err
 		}
 	}
-	return printIndexSize(*dbPath)
+	return printIndexSize(s, *dbPath)
 }
 
 func printVolumeTotals(volumes []store.Volume, stats map[string]store.VolumeStats) error {
@@ -110,15 +110,38 @@ func printExtensionTotals(s *store.Store, volumeIDs []string, top int) error {
 	return w.Flush()
 }
 
-// printIndexSize reports how much disk the index itself uses, which is the
-// question that follows "how many files did you say?".
-func printIndexSize(dbPath string) error {
+// bytesPerEntryHint is roughly what a freshly compacted index costs per entry.
+// Well above it means space is being held by deleted rows in the search index.
+const bytesPerEntryHint = 700
+
+// printIndexSize reports how much disk the index itself uses, and how that
+// compares with the number of entries it holds.
+//
+// The per-entry figure is the useful part: "1.1 GB" alone says nothing about
+// whether an index is bloated, whereas bytes per entry does.
+func printIndexSize(s *store.Store, dbPath string) error {
 	path := resolveIndexPath(dbPath)
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil // not worth failing the whole report over
 	}
+
+	entries, err := s.EntryCount()
+	if err != nil {
+		return err
+	}
+
 	fmt.Printf("\nindex: %s (%s)\n", path, formatSize(info.Size()))
+	if entries == 0 {
+		return nil
+	}
+
+	perEntry := info.Size() / entries
+	fmt.Printf("       %d bytes per entry across %s entries\n", perEntry, formatCount(entries))
+	if perEntry > bytesPerEntryHint {
+		fmt.Println("       larger than expected — run 'trawl compact' to reclaim space " +
+			"held by deleted entries")
+	}
 	return nil
 }
 

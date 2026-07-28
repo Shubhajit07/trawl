@@ -44,6 +44,7 @@ trawl find heat                              # search
 | `trawl stat` | show what the index contains |
 | `trawl dupes` | find files with identical contents |
 | `trawl doctor <path>` | measure how a share behaves before indexing it |
+| `trawl compact` | rebuild the search index and reclaim disk space |
 | `trawl merge <index.db>` | merge another machine's index into this one |
 
 Options may appear before or after the query: `trawl find heat --ext mkv` and
@@ -104,6 +105,32 @@ first 64KB, then hash in full to confirm. Files are read in parallel, because on
 a NAS each read is a round trip. `--quick` stops after the 64KB pass — faster, but
 those results are *likely* rather than certainly identical, which is not a good
 basis for deleting anything.
+
+### Index size
+
+`trawl stat` reports the index size and, more usefully, bytes per entry:
+
+```
+index: ~/Library/Application Support/trawl/index.db (1.1 GB)
+       764 bytes per entry across 1,440,372 entries
+```
+
+Around 550 bytes per entry is normal. Well above that means space is being held
+by deleted entries, and `trawl compact` will reclaim it:
+
+```
+$ trawl compact
+done in 450ms: 34 MB -> 28 MB
+reclaimed 6.2 MB (18%)
+```
+
+FTS5 keeps its search index in append-only segments: deleting a file writes a
+tombstone rather than removing its terms, and every scan adds new segments. In
+testing, replacing half the files in a tree grew the index by a quarter while the
+number of entries stayed identical. Compaction is manual rather than automatic
+because VACUUM rewrites the whole file — it needs its own size again in free disk
+space, and takes roughly ten seconds per million entries. Worth running after a
+large deletion, or occasionally from cron.
 
 ## How it works
 

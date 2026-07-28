@@ -82,6 +82,12 @@ func commands() []command {
 			run:     runDoctor,
 		},
 		{
+			name:    "compact",
+			summary: "rebuild the search index and reclaim disk space",
+			usage:   "trawl compact",
+			run:     runCompact,
+		},
+		{
 			name:    "merge",
 			summary: "merge another machine's index into this one",
 			usage:   "trawl merge <path-to-index.db>",

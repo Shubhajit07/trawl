@@ -91,6 +91,42 @@ func tracked(result, writable bool) string {
 	return "no — scans will compare entry names instead"
 }
 
+func runCompact(args []string) error {
+	cmd := findCommand("compact")
+	fs, dbPath := newFlagSet(cmd)
+	if _, err := parseArgs(fs, args); err != nil {
+		return err
+	}
+
+	path := resolveIndexPath(*dbPath)
+	s, err := openIndex(*dbPath)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+
+	fmt.Printf("compacting %s\n", path)
+	fmt.Println("this rewrites the whole index, so it needs about its own size in free disk space")
+
+	started := time.Now()
+	stats, err := s.Compact(path)
+	if err != nil {
+		return err
+	}
+
+	fmt.Printf("done in %s: %s -> %s\n",
+		time.Since(started).Round(time.Millisecond),
+		formatSize(stats.BeforeBytes), formatSize(stats.AfterBytes))
+
+	if reclaimed := stats.Reclaimed(); reclaimed > 0 {
+		percent := 100 * float64(reclaimed) / float64(stats.BeforeBytes)
+		fmt.Printf("reclaimed %s (%.0f%%)\n", formatSize(reclaimed), percent)
+	} else {
+		fmt.Println("nothing to reclaim; the index was already compact")
+	}
+	return nil
+}
+
 func runMerge(args []string) error {
 	cmd := findCommand("merge")
 	fs, dbPath := newFlagSet(cmd)
